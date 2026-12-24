@@ -4,7 +4,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from link_bot import BOT_COMMANDS, Config, JsonHttp, LinkBotError, LinkTransfer, NetworkError, ProgressReporter, TelegramApiError, TelegramBotApi, TgdlApi, handle_command, parse_message_link
+from link_bot import BOT_COMMANDS, Config, JsonHttp, LinkBotError, LinkTransfer, LocalServiceUnavailable, NetworkError, ProgressReporter, TelegramApiError, TelegramBotApi, TgdlApi, handle_command, parse_message_link
 import urllib.error
 
 
@@ -445,6 +445,18 @@ class ReliabilityBoundaryTests(unittest.TestCase):
             def send(self,*a): self.sends+=1; return 9
             def edit(self,*a): self.edits+=1; raise TelegramApiError("message to edit not found")
         b=B(); r=ProgressReporter(b,1); r.progress_id=1; r.update("a",True); r.update("b",True); self.assertEqual(b.sends,1)
+
+    def test_response_read_connection_reset_is_network_error(self):
+        api = TelegramBotApi("x")
+        api.opener = type("O", (), {"open": lambda _, req, timeout=30: self.response(error=ConnectionResetError("reset"))})()
+        with self.assertRaisesRegex(NetworkError, "ConnectionResetError"):
+            api.call("sendMessage", {})
+
+    def test_local_response_read_connection_reset_is_local_unavailable(self):
+        api = JsonHttp("http://127.0.0.1:3000")
+        api.opener = type("O", (), {"open": lambda _, req, timeout=30: self.response(error=ConnectionResetError("reset"))})()
+        with self.assertRaises(LocalServiceUnavailable):
+            api.request("GET", "/health")
 
     def test_http_error_classification(self):
         import urllib.error

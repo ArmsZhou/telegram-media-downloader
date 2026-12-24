@@ -191,6 +191,10 @@ class JsonHttp:
             if self.base.startswith("https://api.telegram.org"):
                 raise NetworkError("Telegram Bot API network failure") from exc
             raise LocalServiceUnavailable("本机 botnick 服务不可用。") from exc
+        except OSError as exc:
+            if self.base.startswith("https://api.telegram.org"):
+                raise NetworkError(f"HTTP transport failed: {type(exc).__name__}") from exc
+            raise LocalServiceUnavailable("本机 botnick 服务不可用。") from exc
         try:
             text = raw.decode("utf-8")
             data = json.loads(text)

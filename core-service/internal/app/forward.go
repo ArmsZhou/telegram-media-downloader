@@ -806,7 +806,14 @@ func (a *App) handleManualForwardGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: "uploading", Total: len(rows), TotalBytes: totalBytes})
 	fallbackMode := false
-	_, sentIDs, uploadErr := sender.SendFiles(r.Context(), accountID, telegram.SendFilesRequest{
+	// Album uploads can take much longer than the HTTP request's client-side
+	// read window.  Keep the Telegram operation alive with a bounded,
+	// size-aware context that is independent of a browser/client disconnect.
+	// Otherwise a long video is canceled mid-upload and reported as
+	// "context canceled" even though the local files are valid.
+	albumCtx, albumCancel := context.WithTimeout(context.WithoutCancel(r.Context()), albumUploadTimeout(totalBytes))
+	defer albumCancel()
+	_, sentIDs, uploadErr := sender.SendFiles(albumCtx, accountID, telegram.SendFilesRequest{
 		Destination: body.Destination,
 		Files:       files,
 		Progress: func(index int, uploaded, total int64) {
@@ -2756,6 +2763,13 @@ func (a *App) safeForwardReason(reason string) string {
 // Bound one upload like a download attempt: 2 minutes plus 1 s per 16 KiB.
 func forwardTimeout(size int64) time.Duration {
 	return min(2*time.Minute+time.Duration(max(size, 0)/(16*1024))*time.Second, 24*time.Hour)
+}
+
+// albumUploadTimeout gives a large album enough time to upload while still
+// bounding a genuinely stuck Telegram operation.  It mirrors the per-file
+// forward budget and is intentionally independent of the HTTP request.
+func albumUploadTimeout(size int64) time.Duration {
+	return forwardTimeout(size)
 }
 
 // ---- Destination access (2.x chat-access rows under a "dest:" key) ---------

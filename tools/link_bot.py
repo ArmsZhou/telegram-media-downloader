@@ -265,11 +265,17 @@ class TgdlApi(JsonHttp):
         last_media = 0
         last_progress = started
         last_time = started
+        stalled = False
         names = [display_name(name) for name in (file_names or [])]
         if len(names) < len(download_ids):
             names.extend(f"媒体 {index + 1}" for index in range(len(names), len(download_ids)))
+        # The POST has its own size-aware socket timeout.  Do not cancel a
+        # healthy large album merely because Telegram has not emitted a new
+        # byte in the last two minutes.  Small requests retain the short
+        # inactivity guard used for genuinely stalled operations.
         while worker.is_alive():
-            if time.monotonic() - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
+            if (UPLOAD_INACTIVITY_TIMEOUT <= 0 or timeout <= UPLOAD_INACTIVITY_TIMEOUT) and time.monotonic() - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
+                stalled = True
                 break
             try:
                 state = self.request("GET", "/api/forward-queue/group/status?progressId=" + urllib.parse.quote(progress_id), timeout=10)
@@ -322,7 +328,7 @@ class TgdlApi(JsonHttp):
         if failure:
             raise failure[0]
         if worker.is_alive():
-            if time.monotonic() - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
+            if stalled:
                 raise LinkBotError("整组转存连续 2 分钟没有进展。")
             raise LinkBotError("整组转存等待超时。")
         return result
@@ -411,7 +417,10 @@ class LinkTransfer:
             total_bytes = sum(_int_field(row, "size", "fileSize", "file_size") or 0 for row in rows)
             # Large videos need a longer HTTP context. Keep a bounded but
             # size-aware budget so the server is not canceled mid-upload.
-            upload_timeout = max(self.config.download_timeout + 120, total_bytes / 500_000.0 + 180.0)
+            # Match the server-side album budget.  The previous throughput
+            # estimate could expire the HTTP request while a large video was
+            # still uploading, which surfaced as context canceled.
+            upload_timeout = max(self.config.download_timeout + 120, total_bytes / 16_384.0 + 120.0)
             file_names = [_text_field(row, "name", "fileName", "file_name") for row in rows]
             result = self.tgdl.forward_group(
                 ids,

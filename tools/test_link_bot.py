@@ -186,10 +186,12 @@ class LinkBotTests(unittest.TestCase):
                     return {"active": [{"groupId": "-100123", "messageId": 44, "received": self.active_polls * 10, "total": 100, "progress": self.active_polls * 10}]}
                 return {"active": []}
 
+        progress = []
         transfer = LinkTransfer(Config("token", 1, "password", poll_seconds=0), ActiveDownloadTgdl())
         with patch("link_bot.DOWNLOAD_INACTIVITY_TIMEOUT", 0.01):
-            rows = transfer._find_downloads(parse_message_link("https://t.me/c/123/44"), set(), 1, time.monotonic())
+            rows = transfer._find_downloads(parse_message_link("https://t.me/c/123/44"), set(), 1, time.monotonic(), progress.append)
         self.assertEqual([row["id"] for row in rows], [9])
+        self.assertTrue(any("已下载" in text and "/s" in text for text in progress))
 
     def test_download_wait_fails_after_inactivity(self):
         class EmptyTgdl(FakeTgdl):

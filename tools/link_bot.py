@@ -374,6 +374,8 @@ class LinkTransfer:
         best_count = 0
         best_bytes = 0
         last_active_signature: tuple[Any, ...] | None = None
+        last_download_bytes = 0
+        last_download_time = time.monotonic()
         queue_snapshot = getattr(self.tgdl, "queue_snapshot", None)
         while True:
             rows = self.tgdl.downloads()
@@ -431,18 +433,28 @@ class LinkTransfer:
                             _int_field(item, "received", "downloadedBytes", "downloaded_bytes"),
                             _int_field(item, "total", "size", "fileSize", "file_size"),
                             _int_field(item, "progress"),
+                            _text_field(item, "fileName", "file_name", "name"),
                             _text_field(item, "status"),
                         ))
                     active_signature = tuple(sorted(matched_active, key=repr))
                     if active_signature and active_signature != last_active_signature:
                         last_active_signature = active_signature
-                        last_progress = time.monotonic()
+                        now = time.monotonic()
+                        last_progress = now
                         active_bytes = sum(value[1] or 0 for value in matched_active)
                         active_total = sum(value[2] or 0 for value in matched_active)
+                        aggregate_bytes = downloaded_bytes + active_bytes
+                        elapsed = max(0.001, now - last_download_time)
+                        speed = max(0, aggregate_bytes - last_download_bytes) / elapsed
+                        last_download_bytes = aggregate_bytes
+                        last_download_time = now
                         if active_total > 0:
+                            total_bytes = downloaded_bytes + active_total
+                            percent = min(100, aggregate_bytes * 100 // total_bytes) if total_bytes else 0
+                            current_name = next((value[4] for value in matched_active if value[4]), "当前媒体")
                             self._report(
                                 progress,
-                                f"正在下载 {min(len(candidates), grouped_count)}/{grouped_count} 个媒体，已接收 {human_bytes(active_bytes)}/{human_bytes(active_total)}。",
+                                f"正在下载第 {min(len(candidates) + 1, grouped_count)}/{grouped_count} 个媒体：{current_name}，{human_bytes(int(speed))}/s，已下载 {human_bytes(aggregate_bytes)}/{human_bytes(total_bytes)}（{percent}%）。",
                             )
                 except LinkBotError:
                     pass

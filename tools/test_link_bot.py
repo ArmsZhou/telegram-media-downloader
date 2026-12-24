@@ -4,7 +4,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from link_bot import BOT_COMMANDS, Config, JsonHttp, LinkBotError, LinkTransfer, TelegramBotApi, TgdlApi, handle_command, parse_message_link
+from link_bot import BOT_COMMANDS, Config, JsonHttp, LinkBotError, LinkTransfer, NetworkError, ProgressReporter, TelegramApiError, TelegramBotApi, TgdlApi, handle_command, parse_message_link
 import urllib.error
 
 
@@ -135,6 +135,58 @@ class LinkBotTests(unittest.TestCase):
         api.request = lambda *args, **kwargs: {"ok": False, "description": "Bad Request: message to edit not found"}
         with self.assertRaisesRegex(LinkBotError, "message to edit not found"):
             api.call("editMessageText", {"chat_id": 1, "message_id": 2, "text": "x"})
+
+
+    def test_telegram_transport_failure_is_not_local_service_error(self):
+        api = TelegramBotApi("test-token")
+
+        class FailingOpener:
+            def open(self, request, timeout=30):
+                raise urllib.error.URLError("DNS failure")
+
+        api.opener = FailingOpener()
+        with self.assertRaisesRegex(NetworkError, "Telegram Bot API"):
+            api.call("sendMessage", {"chat_id": 1, "text": "x"})
+
+    def test_initial_timeout_does_not_retry_ambiguous_send(self):
+        class FakeBot:
+            def __init__(self): self.sends = 0
+            def send(self, chat_id, text):
+                self.sends += 1
+                raise NetworkError("网络请求超时")
+            def edit(self, *args): raise AssertionError("edit must not run")
+        bot = FakeBot()
+        reporter = ProgressReporter(bot, 1)
+        self.assertFalse(reporter.start("开始"))
+        self.assertFalse(reporter.update("完成", force=True))
+        self.assertEqual(bot.sends, 1)
+
+    def test_edit_api_failure_replaces_once_without_overwriting_success(self):
+        class FakeBot:
+            def __init__(self): self.calls = []; self.next_id = 8
+            def send(self, chat_id, text): self.calls.append(("send", text)); return self.next_id
+            def edit(self, chat_id, message_id, text):
+                self.calls.append(("edit", message_id, text))
+                raise TelegramApiError("Telegram Bot API 请求失败：message not found")
+        bot = FakeBot()
+        reporter = ProgressReporter(bot, 1)
+        self.assertTrue(reporter.start("开始"))
+        self.assertFalse(reporter.update("完成", force=True))
+        self.assertEqual([c[0] for c in bot.calls], ["send", "edit", "send"])
+        self.assertEqual(reporter.progress_id, 8)
+
+    def test_edit_timeout_does_not_send_duplicate_replacement(self):
+        class FakeBot:
+            def __init__(self): self.calls = []
+            def send(self, chat_id, text): self.calls.append("send"); return 7
+            def edit(self, chat_id, message_id, text):
+                self.calls.append("edit")
+                raise NetworkError("网络请求超时")
+        bot = FakeBot()
+        reporter = ProgressReporter(bot, 1)
+        reporter.start("开始")
+        self.assertFalse(reporter.update("完成", force=True))
+        self.assertEqual(bot.calls, ["send", "edit"])
 
     def test_parse_public(self):
         link = parse_message_link("https://t.me/example/44")

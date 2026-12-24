@@ -92,6 +92,18 @@ class LinkBotError(RuntimeError):
     pass
 
 
+class TelegramApiError(LinkBotError):
+    """Telegram accepted the request but returned an API-level failure."""
+
+
+class NetworkError(LinkBotError):
+    """The request outcome is unknown because transport failed or timed out."""
+
+
+class LocalServiceUnavailable(LinkBotError):
+    """The local tgdl service could not be reached."""
+
+
 def _int_field(row: dict[str, Any], *names: str) -> int | None:
     """Read an integer field from either the API or test spelling."""
     for name in names:
@@ -168,9 +180,18 @@ class JsonHttp:
                 detail = f"HTTP {exc.code}"
             raise LinkBotError(str(detail)) from exc
         except urllib.error.URLError as exc:
-            raise LinkBotError("本机 botnick 服务不可用。") from exc
-        except (TimeoutError, OSError) as exc:
-            raise LinkBotError("网络请求暂时失败，请稍后重试。") from exc
+            reason = exc.reason
+            if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+                raise NetworkError("网络请求超时，请稍后重试。") from exc
+            if self.base.startswith("https://api.telegram.org"):
+                raise NetworkError("Telegram Bot API 网络请求失败，请稍后重试。") from exc
+            raise LocalServiceUnavailable("本机 botnick 服务不可用。") from exc
+        except TimeoutError as exc:
+            raise NetworkError("网络请求超时，请稍后重试。") from exc
+        except OSError as exc:
+            if self.base.startswith("https://api.telegram.org"):
+                raise NetworkError("Telegram Bot API 网络请求失败，请稍后重试。") from exc
+            raise LocalServiceUnavailable("本机 botnick 服务不可用。") from exc
 
 
 class TelegramBotApi(JsonHttp):
@@ -178,10 +199,15 @@ class TelegramBotApi(JsonHttp):
         super().__init__(f"https://api.telegram.org/bot{token}")
 
     def call(self, method: str, payload: Any | None = None, timeout: float = 40) -> Any:
-        result = self.request("POST", f"/{method}", payload or {}, timeout=timeout)
+        try:
+            result = self.request("POST", f"/{method}", payload or {}, timeout=timeout)
+        except NetworkError:
+            raise
+        except LinkBotError as exc:
+            raise TelegramApiError(f"Telegram Bot API 请求失败：{exc}") from exc
         if result.get("ok") is not True:
             description = result.get("description") or result.get("error") or "未知错误"
-            raise LinkBotError(f"Telegram Bot API 请求失败：{description}")
+            raise TelegramApiError(f"Telegram Bot API 请求失败：{description}")
         return result.get("result")
 
     def send(self, chat_id: int, text: str) -> int | None:
@@ -706,6 +732,84 @@ def handle_command(command: str, config: Config, tgdl: TgdlApi, busy: bool, queu
     return None
 
 
+class ProgressReporter:
+    """Own the progress message lifecycle and avoid retries with unknown delivery."""
+
+    def __init__(self, bot: TelegramBotApi, chat_id: int):
+        self.bot = bot
+        self.chat_id = chat_id
+        self.progress_id: int | None = None
+        self.last_progress = 0.0
+        self.last_progress_text: str | None = None
+        self.initial_delivery_unknown = False
+
+    def start(self, text: str) -> bool:
+        try:
+            message_id = self.bot.send(self.chat_id, text)
+        except NetworkError as exc:
+            # A timeout can mean Telegram received the message. Never retry it
+            # automatically because that can create a duplicate progress entry.
+            self.initial_delivery_unknown = True
+            log_event("initial progress send outcome unknown " + str(exc))
+            return False
+        except LinkBotError as exc:
+            log_event("initial progress send failed " + str(exc))
+            return False
+        self.progress_id = message_id
+        self.last_progress_text = text
+        return message_id is not None
+
+    def update(self, status: str, force: bool = False) -> bool:
+        if force:
+            log_event("final " + status)
+        if self.progress_id is None:
+            if force and not self.initial_delivery_unknown:
+                try:
+                    replacement = self.bot.send(self.chat_id, status)
+                except LinkBotError as exc:
+                    log_event("progress send failed " + str(exc))
+                    return False
+                self.progress_id = replacement
+                self.last_progress_text = status
+                return replacement is not None
+            return False
+        now = time.monotonic()
+        if not force and now - self.last_progress < 2.0:
+            return True
+        if status == self.last_progress_text:
+            self.last_progress = now
+            return True
+        try:
+            self.bot.edit(self.chat_id, self.progress_id, status)
+        except TelegramApiError as exc:
+            if "message is not modified" in str(exc).lower():
+                self.last_progress = now
+                self.last_progress_text = status
+                return True
+            log_event("edit failed " + str(exc))
+            # API rejection proves that this edit did not take effect, so a
+            # replacement is safe. Install the new id only after send succeeds.
+            try:
+                replacement = self.bot.send(self.chat_id, status)
+            except LinkBotError as send_exc:
+                log_event("progress replacement failed " + str(send_exc))
+                return False
+            if replacement is not None:
+                self.progress_id = replacement
+                self.last_progress = now
+                self.last_progress_text = status
+                log_event("progress replacement sent")
+            return False
+        except NetworkError as exc:
+            # Edit delivery is unknown after a transport failure. A replacement
+            # could duplicate a message that Telegram already edited.
+            log_event("edit outcome unknown " + str(exc))
+            return False
+        self.last_progress = now
+        self.last_progress_text = status
+        return True
+
+
 def run() -> None:
     config = Config.from_env()
     bot = TelegramBotApi(config.bot_token)
@@ -739,52 +843,12 @@ def run() -> None:
         nonlocal active
         with state_lock:
             active = True
-        progress_id: int | None = None
-        last_progress = 0.0
-        last_progress_text: str | None = None
+        reporter = ProgressReporter(bot, config.owner_id)
         try:
-            try:
-                initial_progress = "已开始处理队列任务，正在下载并转存。"
-                progress_id = bot.send(config.owner_id, initial_progress)
-                last_progress_text = initial_progress
-            except LinkBotError:
-                pass
+            reporter.start("已开始处理队列任务，正在下载并转存。")
 
             def update_progress(status: str, force: bool = False) -> bool:
-                nonlocal last_progress, last_progress_text, progress_id
-                if force:
-                    log_event("final " + status)
-                if progress_id is None:
-                    if force:
-                        safe_send(status)
-                    return False
-                now = time.monotonic()
-                if not force and now - last_progress < 2.0:
-                    return True
-                if status == last_progress_text:
-                    # Telegram returns HTTP 400 for editMessageText when the
-                    # text is unchanged.  A forced final report commonly
-                    # repeats the last progress line, so skip the no-op edit.
-                    last_progress = now
-                    return True
-                try:
-                    bot.edit(config.owner_id, progress_id, status)
-                    last_progress = now
-                    last_progress_text = status
-                    return True
-                except LinkBotError as exc:
-                    if "message is not modified" in str(exc).lower():
-                        last_progress = now
-                        last_progress_text = status
-                        return True
-                    log_event("edit failed " + str(exc))
-                    replacement = safe_send(status)
-                    if replacement is not None:
-                        progress_id = replacement
-                        last_progress = now
-                        last_progress_text = status
-                        log_event("progress replacement sent")
-                    return False
+                return reporter.update(status, force=force)
 
             result = transfer.process(text, update_progress)
             if link_key:
@@ -798,7 +862,7 @@ def run() -> None:
             with state_lock:
                 inflight_links.discard(link_key)
             update_progress(f"转存失败：{exc}", force=True)
-            if progress_id is None:
+            if reporter.progress_id is None and not reporter.initial_delivery_unknown:
                 safe_send(str(exc))
         finally:
             with state_lock:

@@ -385,44 +385,21 @@ func (s *fileSender) sendAlbumIndividually(ctx context.Context, peer tg.InputPee
 	}
 
 	sentIDs := make([]int, 0, len(items))
-	if len(valid) >= 2 {
-		groupItems := make([]tg.InputSingleMedia, 0, len(valid))
-		groupIndexes := make([]int, 0, len(valid))
-		for _, index := range valid {
-			item := items[index]
-			var random [8]byte
-			if _, err := rand.Read(random[:]); err != nil {
-				invalid = append(invalid, index)
-				continue
-			}
-			item.RandomID = int64(binary.LittleEndian.Uint64(random[:]))
-			groupItems = append(groupItems, item)
-			groupIndexes = append(groupIndexes, index)
+	groups := map[string][]int{}
+	for _, index := range valid {
+		groups[mediaAlbumClass(items[index])] = append(groups[mediaAlbumClass(items[index])], index)
+	}
+	for _, indexes := range groups {
+		if len(indexes) < 2 {
+			invalid = append(invalid, indexes...)
+			continue
 		}
-		if len(groupItems) >= 2 {
-			api, ok := s.api.(interface {
-				MessagesSendMultiMedia(context.Context, *tg.MessagesSendMultiMediaRequest) (tg.UpdatesClass, error)
-			})
-			if ok {
-				updates, err := api.MessagesSendMultiMedia(ctx, &tg.MessagesSendMultiMediaRequest{Peer: peer, ReplyTo: forwardTopicReply(req.TopicID), MultiMedia: groupItems, Noforwards: req.Protect})
-				if err == nil {
-					sentIDs = append(sentIDs, sentMessageIDs(updates, inputRandomIDs(groupItems))...)
-					if len(sentIDs) == len(groupItems) && req.Progress != nil {
-						for _, index := range groupIndexes {
-							req.Progress(index, req.Files[index].Size, req.Files[index].Size)
-						}
-					}
-				} else {
-					invalid = append(invalid, valid...)
-				}
-			} else {
-				invalid = append(invalid, valid...)
-			}
-		} else {
-			invalid = append(invalid, valid...)
+		ids, err := s.sendAlbumIndexes(ctx, peer, req, items, indexes)
+		if err != nil {
+			invalid = append(invalid, indexes...)
+			continue
 		}
-	} else {
-		invalid = append(invalid, valid...)
+		sentIDs = append(sentIDs, ids...)
 	}
 
 	remaining := make([]int, 0, len(invalid))
@@ -437,6 +414,50 @@ func (s *fileSender) sendAlbumIndividually(ctx context.Context, peer tg.InputPee
 	sentIDs = append(sentIDs, individualIDs...)
 	if err != nil {
 		return sentIDs, err
+	}
+	return sentIDs, nil
+}
+
+func mediaAlbumClass(item tg.InputSingleMedia) string {
+	switch item.Media.(type) {
+	case *tg.InputMediaPhoto:
+		return "photo"
+	case *tg.InputMediaDocument:
+		return "document"
+	default:
+		return fmt.Sprintf("%T", item.Media)
+	}
+}
+
+func (s *fileSender) sendAlbumIndexes(ctx context.Context, peer tg.InputPeerClass, req SendFilesRequest, items []tg.InputSingleMedia, indexes []int) ([]int, error) {
+	api, ok := s.api.(interface {
+		MessagesSendMultiMedia(context.Context, *tg.MessagesSendMultiMediaRequest) (tg.UpdatesClass, error)
+	})
+	if !ok {
+		return nil, errors.New("Telegram API does not support album uploads")
+	}
+	groupItems := make([]tg.InputSingleMedia, 0, len(indexes))
+	for _, index := range indexes {
+		item := items[index]
+		var random [8]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, err
+		}
+		item.RandomID = int64(binary.LittleEndian.Uint64(random[:]))
+		groupItems = append(groupItems, item)
+	}
+	updates, err := api.MessagesSendMultiMedia(ctx, &tg.MessagesSendMultiMediaRequest{Peer: peer, ReplyTo: forwardTopicReply(req.TopicID), MultiMedia: groupItems, Noforwards: req.Protect})
+	if err != nil {
+		return nil, err
+	}
+	sentIDs := sentMessageIDs(updates, inputRandomIDs(groupItems))
+	if len(sentIDs) != len(groupItems) {
+		return nil, errors.New("Telegram 未返回完整相册消息号")
+	}
+	if req.Progress != nil {
+		for _, index := range indexes {
+			req.Progress(index, req.Files[index].Size, req.Files[index].Size)
+		}
 	}
 	return sentIDs, nil
 }

@@ -170,6 +170,27 @@ class LinkBotTests(unittest.TestCase):
             rows = transfer._find_downloads(parse_message_link("https://t.me/c/123/44"), set(), 1, time.monotonic())
         self.assertEqual([row["id"] for row in rows], [9])
 
+    def test_download_wait_uses_active_queue_progress(self):
+        class ActiveDownloadTgdl(FakeTgdl):
+            def __init__(self):
+                super().__init__(rows=[{"id": 9, "group_id": "-100123", "message_id": 44, "size": 100}])
+                self.active_polls = 0
+
+            def downloads(self):
+                self.download_polls += 1
+                return self.rows if self.download_polls >= 4 else []
+
+            def queue_snapshot(self):
+                self.active_polls += 1
+                if self.active_polls <= 3:
+                    return {"active": [{"groupId": "-100123", "messageId": 44, "received": self.active_polls * 10, "total": 100, "progress": self.active_polls * 10}]}
+                return {"active": []}
+
+        transfer = LinkTransfer(Config("token", 1, "password", poll_seconds=0), ActiveDownloadTgdl())
+        with patch("link_bot.DOWNLOAD_INACTIVITY_TIMEOUT", 0.01):
+            rows = transfer._find_downloads(parse_message_link("https://t.me/c/123/44"), set(), 1, time.monotonic())
+        self.assertEqual([row["id"] for row in rows], [9])
+
     def test_download_wait_fails_after_inactivity(self):
         class EmptyTgdl(FakeTgdl):
             def __init__(self):

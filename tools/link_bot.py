@@ -201,6 +201,10 @@ class TgdlApi(JsonHttp):
         self.ensure_login()
         return list((self.request("GET", "/api/downloads/all?limit=500", timeout=30).get("files") or []))
 
+    def queue_snapshot(self) -> dict[str, Any]:
+        self.ensure_login()
+        return self.request("GET", "/api/queue/snapshot", timeout=30)
+
     def enqueue_forward(self, download_ids: list[int], destination: str) -> dict[str, Any]:
         self.ensure_login()
         return self.request("POST", "/api/forward-queue", {"ids": download_ids, "destination": destination}, timeout=30)
@@ -369,6 +373,8 @@ class LinkTransfer:
         last_progress = time.monotonic()
         best_count = 0
         best_bytes = 0
+        last_active_signature: tuple[Any, ...] | None = None
+        queue_snapshot = getattr(self.tgdl, "queue_snapshot", None)
         while True:
             rows = self.tgdl.downloads()
             candidates: list[dict[str, Any]] = []
@@ -404,6 +410,42 @@ class LinkTransfer:
                 best_count = max(best_count, len(candidates))
                 best_bytes = max(best_bytes, downloaded_bytes)
                 last_progress = time.monotonic()
+            if callable(queue_snapshot):
+                try:
+                    active_rows = list((queue_snapshot().get("active") or []))
+                    matched_active = []
+                    for item in active_rows:
+                        item_message_id = _int_field(item, "messageId", "message_id")
+                        item_group_id = _text_field(item, "groupId", "group_id")
+                        matches_group = bool(link.numeric_chat_id and item_group_id == link.numeric_chat_id)
+                        matches_message = bool(grouped_message_ids and item_message_id in grouped_message_ids)
+                        matches_public_window = bool(
+                            not link.numeric_chat_id
+                            and item_message_id is not None
+                            and abs(item_message_id - link.message_id) <= 10
+                        )
+                        if not (matches_group or matches_message or matches_public_window):
+                            continue
+                        matched_active.append((
+                            item_message_id,
+                            _int_field(item, "received", "downloadedBytes", "downloaded_bytes"),
+                            _int_field(item, "total", "size", "fileSize", "file_size"),
+                            _int_field(item, "progress"),
+                            _text_field(item, "status"),
+                        ))
+                    active_signature = tuple(sorted(matched_active, key=repr))
+                    if active_signature and active_signature != last_active_signature:
+                        last_active_signature = active_signature
+                        last_progress = time.monotonic()
+                        active_bytes = sum(value[1] or 0 for value in matched_active)
+                        active_total = sum(value[2] or 0 for value in matched_active)
+                        if active_total > 0:
+                            self._report(
+                                progress,
+                                f"正在下载 {min(len(candidates), grouped_count)}/{grouped_count} 个媒体，已接收 {human_bytes(active_bytes)}/{human_bytes(active_total)}。",
+                            )
+                except LinkBotError:
+                    pass
             # A retry can point at a group that was downloaded successfully by
             # an earlier run but never uploaded. Reuse those exact records
             # instead of waiting forever for new rows after botnick dedupes the

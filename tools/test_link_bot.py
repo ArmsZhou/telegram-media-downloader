@@ -80,6 +80,32 @@ class LinkBotTests(unittest.TestCase):
         self.assertIn("目标频道", handle_command("/manage", cfg, tgdl, False))
         self.assertIn("当前有任务", handle_command("/cancel", cfg, tgdl, True))
 
+    def test_clear_is_blocked_while_busy(self):
+        cfg = Config("token", 123, "password")
+        tgdl = type("Status", (), {"clear_downloads": lambda self: (_ for _ in ()).throw(AssertionError("must not clear"))})()
+        self.assertIn("不能清理", handle_command("/clear", cfg, tgdl, True))
+
+    def test_clear_queues_media_deletion_and_keeps_session(self):
+        cfg = Config("token", 123, "password")
+        calls = []
+        class ClearApi:
+            def clear_downloads(self):
+                calls.append("clear")
+                return 2
+        response = handle_command("/clear", cfg, ClearApi(), False)
+        self.assertEqual(calls, ["clear"])
+        self.assertIn("媒体文件、缩略图和记录", response)
+        self.assertIn("配置与 Telegram 登录会话已保留", response)
+
+    def test_clear_downloads_uses_safe_bulk_delete_batches(self):
+        api = TgdlApi.__new__(TgdlApi)
+        api.ensure_login = lambda: None
+        api.downloads = lambda: [{"id": 3}, {"id": 4}, {"id": "bad"}]
+        calls = []
+        api.request = lambda method, path, payload=None, timeout=30: calls.append((method, path, payload)) or {"success": True}
+        self.assertEqual(api.clear_downloads(), 2)
+        self.assertEqual(calls, [("POST", "/api/downloads/bulk-delete", {"ids": [3, 4]})])
+
     def test_network_error_is_wrapped_for_polling_loop(self):
         http = JsonHttp("https://example.invalid")
 

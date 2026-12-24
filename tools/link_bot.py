@@ -38,6 +38,7 @@ BOT_COMMANDS = (
     ("cancel", "取消当前任务"),
     ("settings", "查看设置与管理入口"),
     ("manage", "打开管理入口"),
+    ("clear", "清理媒体与下载记录"),
 )
 
 
@@ -329,6 +330,20 @@ class TgdlApi(JsonHttp):
         self.ensure_login()
         return self.request("GET", "/api/forward-queue?page=1", timeout=30)
 
+    def clear_downloads(self) -> int:
+        """Queue safe bulk deletion of media, thumbnails, and catalogue rows.
+
+        The bulk-delete endpoint only removes referenced media assets and rows.
+        It never touches dashboard configuration or Telegram account sessions.
+        """
+        self.ensure_login()
+        rows = self.downloads()
+        ids = [int(row["id"]) for row in rows if str(row.get("id", "")).isdigit() and int(row["id"]) > 0]
+        for start in range(0, len(ids), 2000):
+            batch = ids[start:start + 2000]
+            self.request("POST", "/api/downloads/bulk-delete", {"ids": batch}, timeout=30)
+        return len(ids)
+
 
 @dataclasses.dataclass(frozen=True)
 class Config:
@@ -619,6 +634,7 @@ HELP_TEXT = """可用命令：
 /cancel 取消当前任务
 /settings 查看目标频道与管理入口
 /manage  打开管理入口
+/clear   删除媒体、缩略图和下载记录
 
 发送 t.me 或 telegram.me 的消息链接即可开始转存。Bot 只接受本人的私聊。"""
 
@@ -641,6 +657,14 @@ def handle_command(command: str, config: Config, tgdl: TgdlApi, busy: bool) -> s
         if busy:
             return "当前有任务正在处理。请等待本条任务结束后再发送新的链接。"
         return "当前没有正在处理的任务。"
+    if name == "/clear":
+        if busy:
+            return "当前有下载或转存任务正在处理，为避免破坏任务，暂不能清理。"
+        try:
+            count = tgdl.clear_downloads()
+            return f"已提交安全清理：{count} 条下载记录对应的媒体文件、缩略图和记录将被删除。配置与 Telegram 登录会话已保留。"
+        except LinkBotError as exc:
+            return f"清理未完成，未改动配置或登录会话：{exc}"
     if name in {"/settings", "/manage"}:
         return (
             "当前设置\n"

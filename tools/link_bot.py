@@ -159,7 +159,8 @@ class TelegramBotApi(JsonHttp):
     def call(self, method: str, payload: Any | None = None, timeout: float = 40) -> Any:
         result = self.request("POST", f"/{method}", payload or {}, timeout=timeout)
         if result.get("ok") is not True:
-            raise LinkBotError("Telegram Bot API 请求失败。")
+            description = result.get("description") or result.get("error") or "未知错误"
+            raise LinkBotError(f"Telegram Bot API 请求失败：{description}")
         return result.get("result")
 
     def send(self, chat_id: int, text: str) -> int | None:
@@ -496,14 +497,15 @@ def run() -> None:
     offset = 0
     busy = threading.Lock()
     completed_links = load_completed_links()
-    def safe_send(text: str) -> None:
+    def safe_send(text: str) -> int | None:
         try:
-            bot.send(config.owner_id, text)
+            message_id = bot.send(config.owner_id, text)
             log_event("send ok")
-        except LinkBotError:
+            return message_id
+        except LinkBotError as exc:
             # Telegram API 网络抖动 must not stop the long-polling process.
-            log_event("send failed")
-            return
+            log_event("send failed " + str(exc))
+            return None
 
     safe_send("转存 Bot 已启动，只接受本人的私聊链接。")
     while True:
@@ -547,7 +549,7 @@ def run() -> None:
                     pass
 
                 def update_progress(status: str, force: bool = False) -> bool:
-                    nonlocal last_progress
+                    nonlocal last_progress, progress_id
                     if force:
                         log_event("final " + status)
                     if progress_id is None:
@@ -561,13 +563,16 @@ def run() -> None:
                         bot.edit(config.owner_id, progress_id, status)
                         last_progress = now
                         return True
-                    except LinkBotError:
-                        # A failed edit must not leave the owner staring at a
-                        # stale download message. Final states are sent as a
-                        # new message when Telegram rejects the edit.
-                        if force:
-                            safe_send(status)
-                            log_event("edit failed, fallback sent")
+                    except LinkBotError as exc:
+                        # If Telegram rejects an edit, immediately replace the
+                        # progress message. Future updates target the new ID,
+                        # so one stale message cannot freeze live progress.
+                        log_event("edit failed " + str(exc))
+                        replacement = safe_send(status)
+                        if replacement is not None:
+                            progress_id = replacement
+                            last_progress = now
+                            log_event("progress replacement sent")
                         return False
 
                 result = transfer.process(text, update_progress)

@@ -72,6 +72,12 @@ class LinkBotTests(unittest.TestCase):
         with self.assertRaisesRegex(LinkBotError, "本机 botnick 服务不可用"):
             http.request("GET", "/health")
 
+    def test_telegram_api_error_keeps_description(self):
+        api = TelegramBotApi("test-token")
+        api.request = lambda *args, **kwargs: {"ok": False, "description": "Bad Request: message to edit not found"}
+        with self.assertRaisesRegex(LinkBotError, "message to edit not found"):
+            api.call("editMessageText", {"chat_id": 1, "message_id": 2, "text": "x"})
+
     def test_parse_public(self):
         link = parse_message_link("https://t.me/example/44")
         self.assertEqual(link.chat_ref, "@example")

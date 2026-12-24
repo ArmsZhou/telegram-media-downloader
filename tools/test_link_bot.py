@@ -149,6 +149,23 @@ class LinkBotTests(unittest.TestCase):
         self.assertTrue(any("下载完成" in text for text in progress))
         self.assertTrue(any("转存成功" in text for text in progress))
 
+    def test_wait_forward_keeps_waiting_while_backend_is_processing(self):
+        class SlowForwardApi(FakeTgdl):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def forward_queue(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"items": [{"messageId": 44, "status": "processing", "destinationStates": []}]}
+                return super().forward_queue()
+
+        fake = SlowForwardApi()
+        cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=1)
+        result = LinkTransfer(cfg, fake)._wait_forward(parse_message_link("https://t.me/c/123/44"), [44], time.monotonic())
+        self.assertEqual(result, "转存成功，共 1 个媒体。")
+
     def test_process_media_group_forwards_all_new_members(self):
         fake = FakeTgdl(grouped_count=3, rows=[
             {"id": 9, "group_id": "-100123", "message_id": 42},

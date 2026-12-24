@@ -597,10 +597,14 @@ class LinkTransfer:
         while True:
             queue = self.tgdl.forward_queue()
             items = list(queue.get("items") or []) + list(queue.get("recent") or [])
+            active_count = 0
             for item in items:
                 message_id = int(item.get("messageId") or 0)
-                if message_id not in wanted or message_id in settled:
+                if message_id not in wanted:
                     continue
+                item_status = str(item.get("status") or "").lower()
+                if item_status in {"pending", "processing"} and message_id not in settled:
+                    active_count += 1
                 destination_states = item.get("destinationStates") or []
                 for state in destination_states:
                     settings = state.get("settings") or {}
@@ -621,7 +625,11 @@ class LinkTransfer:
             if len(settled) > last_settled_count:
                 last_settled_count = len(settled)
                 last_progress = time.monotonic()
-            self._report(progress, f"正在转存 {len(settled)}/{len(wanted)} 个媒体。")
+            if active_count:
+                last_progress = time.monotonic()
+                self._report(progress, f"正在转存 {len(settled)}/{len(wanted)} 个媒体，后台仍在上传。")
+            else:
+                self._report(progress, f"正在转存 {len(settled)}/{len(wanted)} 个媒体。")
             if time.monotonic() - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
                 raise LinkBotError(f"转存连续 2 分钟没有进展，已确认 {len(settled)}/{len(wanted)} 个媒体。")
             time.sleep(self.config.poll_seconds)

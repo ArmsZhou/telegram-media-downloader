@@ -383,9 +383,6 @@ class LinkBotTests(unittest.TestCase):
                 api.forward_group([9], "-100999", 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class ReliabilityBoundaryTests(unittest.TestCase):
     def response(self, status=200, body=b'{}', error=None):
         class R:
@@ -420,3 +417,45 @@ class ReliabilityBoundaryTests(unittest.TestCase):
             def edit(self,*a): self.c.append('edit'); raise self.err
         b=B(TelegramApiError('message to edit not found')); r=ProgressReporter(b,1); r.progress_id=1; r.update('x',True); r.update('y',True); self.assertEqual(b.c,['edit','send'])
         b=B(TelegramApiError('Too Many Requests')); r=ProgressReporter(b,1); r.progress_id=1; r.update('x',True); self.assertEqual(b.c,['edit'])
+
+    def test_fail_sends_once_after_explicit_initial_failure(self):
+        class B:
+            def __init__(self): self.calls=[]
+            def send(self,*a): self.calls.append("send"); return 4
+            def edit(self,*a): self.calls.append("edit")
+        b=B(); r=ProgressReporter(b,1); self.assertTrue(r.fail("错误")); self.assertEqual(b.calls,["send"]); r.fail("再次"); self.assertEqual(b.calls,["send"])
+
+    def test_fail_does_not_send_after_unknown_initial(self):
+        class B:
+            def send(self,*a): raise NetworkError("timeout")
+            def edit(self,*a): raise AssertionError()
+        b=B(); r=ProgressReporter(b,1); r.start("开始"); r.fail("错误"); r.update("错误",True)
+
+    def test_fallback_unknown_or_api_failure_locks(self):
+        for error in (NetworkError("timeout"), TelegramApiError("bad request")):
+            class B:
+                def __init__(self): self.calls=0
+                def send(self,*a): self.calls+=1; raise error
+                def edit(self,*a): raise AssertionError()
+            b=B(); r=ProgressReporter(b,1); r.fail("错误"); r.fail("再次"); r.update("再次",True); self.assertEqual(b.calls,1)
+
+    def test_replacement_success_then_second_replace_is_blocked(self):
+        class B:
+            def __init__(self): self.sends=0; self.edits=0
+            def send(self,*a): self.sends+=1; return 9
+            def edit(self,*a): self.edits+=1; raise TelegramApiError("message to edit not found")
+        b=B(); r=ProgressReporter(b,1); r.progress_id=1; r.update("a",True); r.update("b",True); self.assertEqual(b.sends,1)
+
+    def test_http_error_classification(self):
+        import urllib.error
+        def check(code, body, error_type):
+            api=TelegramBotApi("x")
+            def opener(req, timeout=30):
+                raise urllib.error.HTTPError(req.full_url, code, "x", {}, io.BytesIO(body))
+            api.opener=type("O",(),{"open":staticmethod(opener)})()
+            with self.assertRaises(error_type): api.call("sendMessage", {})
+        check(500,b'{"error":"x"}',NetworkError); check(408,b'{"error":"x"}',NetworkError)
+        check(400,b'{"ok":false,"description":"bad"}',TelegramApiError); check(400,b'<html>',NetworkError)
+
+if __name__ == "__main__":
+    unittest.main()

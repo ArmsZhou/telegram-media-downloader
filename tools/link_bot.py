@@ -787,7 +787,6 @@ class ProgressReporter:
         """Send the single allowed fallback, with a terminal attempt marker."""
         if self.fallback_attempted or self.initial_delivery_unknown or self.locked:
             return False
-        self.fallback_attempted = True
         return self.update(status, force=True)
 
     def update(self, status: str, force: bool = False) -> bool:

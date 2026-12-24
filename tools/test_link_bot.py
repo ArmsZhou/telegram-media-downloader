@@ -3,7 +3,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from link_bot import Config, JsonHttp, LinkBotError, LinkTransfer, TelegramBotApi, TgdlApi, parse_message_link
+from link_bot import BOT_COMMANDS, Config, JsonHttp, LinkBotError, LinkTransfer, TelegramBotApi, TgdlApi, handle_command, parse_message_link
 import urllib.error
 
 
@@ -60,6 +60,25 @@ class LinkBotTests(unittest.TestCase):
         api.edit(1, 17, "下载完成 1/1，准备转存。")
         self.assertEqual([call[0] for call in calls], ["sendMessage", "editMessageText"])
         self.assertEqual(calls[1][1]["message_id"], 17)
+
+    def test_command_menu_is_owner_scoped(self):
+        api = TelegramBotApi("test-token")
+        calls = []
+        api.call = lambda method, payload=None, timeout=40: calls.append((method, payload)) or True
+        api.set_commands(123)
+        self.assertEqual(calls[0][0], "setMyCommands")
+        self.assertEqual(calls[0][1]["scope"], {"type": "chat", "chat_id": 123})
+        self.assertEqual([item["command"] for item in calls[0][1]["commands"]], [name for name, _ in BOT_COMMANDS])
+
+    def test_commands_have_chinese_responses(self):
+        cfg = Config("token", 123, "password", target_id="-100999")
+        tgdl = type("Status", (), {"downloads": lambda self: [], "queue_snapshot": lambda self: {}})()
+        self.assertIn("欢迎使用", handle_command("/start", cfg, tgdl, False))
+        self.assertIn("/status", handle_command("/help", cfg, tgdl, False))
+        self.assertIn("本人私聊", handle_command("/ping@my_bot", cfg, tgdl, False))
+        self.assertIn("没有正在处理", handle_command("/cancel", cfg, tgdl, False))
+        self.assertIn("目标频道", handle_command("/manage", cfg, tgdl, False))
+        self.assertIn("当前有任务", handle_command("/cancel", cfg, tgdl, True))
 
     def test_network_error_is_wrapped_for_polling_loop(self):
         http = JsonHttp("https://example.invalid")

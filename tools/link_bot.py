@@ -28,6 +28,18 @@ STATE_PATH = Path(__file__).with_name("linkbot-state.json")
 DOWNLOAD_INACTIVITY_TIMEOUT = 120.0
 UPLOAD_INACTIVITY_TIMEOUT = 120.0
 
+# Telegram shows these entries in the bot command menu. Keep descriptions short
+# enough for mobile clients while making the private, owner-only scope clear.
+BOT_COMMANDS = (
+    ("start", "开始使用转存 Bot"),
+    ("help", "查看帮助和支持的命令"),
+    ("status", "查看下载与转存状态"),
+    ("ping", "检查 Bot 是否在线"),
+    ("cancel", "取消当前任务"),
+    ("settings", "查看设置与管理入口"),
+    ("manage", "打开管理入口"),
+)
+
 
 def log_event(text: str) -> None:
     """Append a short, non-secret diagnostic line for local troubleshooting."""
@@ -176,6 +188,15 @@ class TelegramBotApi(JsonHttp):
 
     def edit(self, chat_id: int, message_id: int, text: str) -> None:
         self.call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text}, timeout=30)
+
+    def set_commands(self, chat_id: int | None = None) -> None:
+        """Register the owner-facing menu without exposing credentials."""
+        payload: dict[str, Any] = {
+            "commands": [{"command": command, "description": description} for command, description in BOT_COMMANDS],
+        }
+        if chat_id is not None:
+            payload["scope"] = {"type": "chat", "chat_id": chat_id}
+        self.call("setMyCommands", payload, timeout=30)
 
 
 class TgdlApi(JsonHttp):
@@ -590,10 +611,64 @@ class LinkTransfer:
             time.sleep(self.config.poll_seconds)
 
 
+HELP_TEXT = """可用命令：
+/start  开始使用
+/help   查看帮助
+/status 查看下载与转存状态
+/ping   检查 Bot 是否在线
+/cancel 取消当前任务
+/settings 查看目标频道与管理入口
+/manage  打开管理入口
+
+发送 t.me 或 telegram.me 的消息链接即可开始转存。Bot 只接受本人的私聊。"""
+
+
+def _command_name(text: str) -> str:
+    """Normalize a Telegram command, including an optional @bot suffix."""
+    return text.strip().split(maxsplit=1)[0].split("@", 1)[0].lower()
+
+
+def handle_command(command: str, config: Config, tgdl: TgdlApi, busy: bool) -> str | None:
+    """Return a user-facing response for a supported command."""
+    name = _command_name(command)
+    if name == "/start":
+        return "欢迎使用私聊转存 Bot。发送 Telegram 消息链接即可下载并转存到目标频道。\n\n" + HELP_TEXT
+    if name == "/help":
+        return HELP_TEXT
+    if name == "/ping":
+        return "在线，已确认本人私聊。"
+    if name == "/cancel":
+        if busy:
+            return "当前有任务正在处理。请等待本条任务结束后再发送新的链接。"
+        return "当前没有正在处理的任务。"
+    if name in {"/settings", "/manage"}:
+        return (
+            "当前设置\n"
+            f"目标频道：{config.target_id}\n"
+            "访问范围：仅限 OWNER_ID 的私聊\n"
+            "管理入口：修改 tools/.linkbot.env 后重启 Bot。"
+        )
+    if name == "/status":
+        if busy:
+            prefix = "当前有任务正在处理。"
+        else:
+            prefix = "当前空闲。"
+        try:
+            downloads = len(tgdl.downloads())
+            queue = tgdl.queue_snapshot()
+            active = len(queue.get("active") or [])
+            pending = len(queue.get("pending") or queue.get("queued") or [])
+            return f"{prefix}\n下载记录：{downloads} 条\n下载中：{active} 条\n队列等待：{pending} 条"
+        except LinkBotError as exc:
+            return f"{prefix}\n暂时无法读取 botnick 状态：{exc}"
+    return None
+
+
 def run() -> None:
     config = Config.from_env()
     bot = TelegramBotApi(config.bot_token)
-    transfer = LinkTransfer(config, TgdlApi(config.dashboard_url, config.dashboard_password))
+    tgdl = TgdlApi(config.dashboard_url, config.dashboard_password)
+    transfer = LinkTransfer(config, tgdl)
     offset = 0
     busy = threading.Lock()
     completed_links = load_completed_links()
@@ -607,7 +682,13 @@ def run() -> None:
             log_event("send failed " + str(exc))
             return None
 
-    safe_send("转存 Bot 已启动，只接受本人的私聊链接。")
+    try:
+        bot.set_commands(config.owner_id)
+        log_event("command menu registered")
+    except LinkBotError as exc:
+        # Menu registration is helpful but must not prevent local transfers.
+        log_event("command menu registration failed " + str(exc))
+    safe_send("转存 Bot 已启动，只接受本人的私聊链接。发送 /help 查看命令。")
     while True:
         try:
             updates = bot.call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message"]}, timeout=35)
@@ -623,8 +704,12 @@ def run() -> None:
                 continue
             text = str(message.get("text", "")).strip()
             log_event("received update=" + str(update.get("update_id", "?")) + " kind=" + ("command" if text.startswith("/") else "link" if text else "other"))
-            if text == "/ping":
-                safe_send("在线，已确认本人私聊。")
+            if text.startswith("/"):
+                response = handle_command(text, config, tgdl, busy.locked())
+                if response is not None:
+                    safe_send(response)
+                else:
+                    safe_send("未识别的命令。发送 /help 查看可用命令。")
                 continue
             if not text:
                 continue

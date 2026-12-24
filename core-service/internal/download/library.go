@@ -26,14 +26,17 @@ import (
 // independent of its message, group and filename; each message retains its own
 // catalog row even when several messages reuse the same physical file.
 type Item struct {
-	GroupID    string
-	GroupName  string
-	MessageID  int64
-	Name       string
-	Type       string
-	Identity   telegram.MediaIdentity
-	Facts      telegram.MediaFacts
-	TTLSeconds int // self-destruct timer of the source media, 0 when none
+	GroupID   string
+	GroupName string
+	MessageID int64
+	// SourceCaption preserves the original Telegram message text for later
+	// manual re-upload.
+	SourceCaption string
+	Name          string
+	Type          string
+	Identity      telegram.MediaIdentity
+	Facts         telegram.MediaFacts
+	TTLSeconds    int // self-destruct timer of the source media, 0 when none
 	// TopicID and TopicName: the forum topic of the message (0 and "" outside
 	// forums). Layout places files: LayoutChatType (default),
 	// LayoutChatTopicType or LayoutChatTypeTopic. Topic layouts only apply
@@ -635,16 +638,16 @@ func (l *Library) register(ctx context.Context, item Item, media candidate, reus
 	inserted := errors.Is(err, sql.ErrNoRows)
 	var id int64
 	facts := item.Facts
-	err = tx.QueryRowContext(ctx, `INSERT INTO downloads(group_id,group_name,message_id,file_name,file_size,file_type,file_path,file_hash,source_hash,telegram_media_kind,telegram_media_id,telegram_media_size,
+	err = tx.QueryRowContext(ctx, `INSERT INTO downloads(group_id,group_name,message_id,source_caption,file_name,file_size,file_type,file_path,file_hash,source_hash,telegram_media_kind,telegram_media_id,telegram_media_size,
 		telegram_mime,media_width,media_height,media_duration_ms,forward_origin,telegram_thumb,ttl_seconds,topic_id,topic_name,status)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'completed') ON CONFLICT(group_id,message_id) DO UPDATE SET
-		group_name=excluded.group_name,file_name=excluded.file_name,file_size=excluded.file_size,file_type=excluded.file_type,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'completed') ON CONFLICT(group_id,message_id) DO UPDATE SET
+		group_name=excluded.group_name,source_caption=excluded.source_caption,file_name=excluded.file_name,file_size=excluded.file_size,file_type=excluded.file_type,
 		file_path=excluded.file_path,file_hash=excluded.file_hash,source_hash=excluded.source_hash,telegram_media_kind=excluded.telegram_media_kind,
 		telegram_media_id=excluded.telegram_media_id,telegram_media_size=excluded.telegram_media_size,
 		telegram_mime=excluded.telegram_mime,media_width=excluded.media_width,media_height=excluded.media_height,
 		media_duration_ms=excluded.media_duration_ms,forward_origin=excluded.forward_origin,telegram_thumb=excluded.telegram_thumb,
 		ttl_seconds=COALESCE(excluded.ttl_seconds,ttl_seconds),topic_id=COALESCE(excluded.topic_id,topic_id),topic_name=COALESCE(excluded.topic_name,topic_name),status='completed' RETURNING id`,
-		item.GroupID, item.GroupName, item.MessageID, item.Name, item.Identity.Size, item.Type, filepath.ToSlash(media.path), media.sha256, nullString(media.sourceSHA), item.Identity.Kind, item.Identity.ID, item.Identity.Size,
+		item.GroupID, item.GroupName, item.MessageID, nullString(item.SourceCaption), item.Name, item.Identity.Size, item.Type, filepath.ToSlash(media.path), media.sha256, nullString(media.sourceSHA), item.Identity.Kind, item.Identity.ID, item.Identity.Size,
 		nullString(facts.Mime), nullInt(int64(facts.Width)), nullInt(int64(facts.Height)), nullInt(facts.DurationMs), nullString(facts.Origin), nullBytes(facts.Thumb), nullInt(int64(item.TTLSeconds)), nullInt(item.TopicID), nullString(item.TopicName)).Scan(&id)
 	if err != nil {
 		return Record{}, err

@@ -385,7 +385,7 @@ func RunMigrations(ctx context.Context, db *sql.DB) (int, error) {
 	// Descriptive Telegram media facts for likely-duplicate detection. Added
 	// columns only; existing rows simply keep NULLs.
 	for _, column := range []struct{ name, kind string }{
-		{"telegram_mime", "TEXT"}, {"media_width", "INTEGER"}, {"media_height", "INTEGER"},
+		{"source_caption", "TEXT"}, {"telegram_mime", "TEXT"}, {"media_width", "INTEGER"}, {"media_height", "INTEGER"},
 		{"media_duration_ms", "INTEGER"}, {"forward_origin", "TEXT"}, {"telegram_thumb", "BLOB"},
 		// SHA-256 of Telegram's original bytes when the published file was
 		// changed on download (HEVC hev1 relabelled to hvc1); NULL otherwise.

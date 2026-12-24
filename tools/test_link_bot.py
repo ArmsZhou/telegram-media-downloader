@@ -167,7 +167,7 @@ class LinkBotTests(unittest.TestCase):
             def send(self, chat_id, text): self.calls.append(("send", text)); return self.next_id
             def edit(self, chat_id, message_id, text):
                 self.calls.append(("edit", message_id, text))
-                raise TelegramApiError("Telegram Bot API 请求失败：message not found")
+                raise TelegramApiError("Telegram Bot API 请求失败：message to edit not found")
         bot = FakeBot()
         reporter = ProgressReporter(bot, 1)
         self.assertTrue(reporter.start("开始"))

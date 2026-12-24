@@ -7,6 +7,8 @@ work to the local botnick HTTP API and never handles a Telegram user session.
 from __future__ import annotations
 
 import dataclasses
+import http.client
+import socket
 import json
 import os
 import queue
@@ -167,31 +169,40 @@ class JsonHttp:
         req = urllib.request.Request(self.base + path, data=body, headers=headers, method=method)
         try:
             with self.opener.open(req, timeout=timeout) as resp:
+                status = int(getattr(resp, "status", 200))
                 raw = resp.read()
-                data = json.loads(raw.decode("utf-8")) if raw else {}
-                if resp.status >= 400:
-                    raise LinkBotError(str(data.get("error", f"HTTP {resp.status}")))
-                return data
         except urllib.error.HTTPError as exc:
             try:
-                data = json.loads(exc.read().decode("utf-8"))
-                detail = data.get("error") or data.get("description") or data.get("message") or f"HTTP {exc.code}"
-            except Exception:
-                detail = f"HTTP {exc.code}"
-            raise LinkBotError(str(detail)) from exc
+                raw = exc.read()
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict) or not data:
+                    raise ValueError("invalid JSON object")
+            except Exception as parse_exc:
+                raise NetworkError(f"HTTP {exc.code}: invalid error response ({type(parse_exc).__name__})") from exc
+            if exc.code >= 500 or exc.code == 408:
+                raise NetworkError(f"HTTP {exc.code}: {data}") from exc
+            raise LinkBotError(f"HTTP {exc.code}: {data}") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError, http.client.HTTPException, socket.timeout, TimeoutError) as exc:
+            raise NetworkError(f"HTTP transport failed: {type(exc).__name__}") from exc
         except urllib.error.URLError as exc:
             reason = exc.reason
-            if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
-                raise NetworkError("网络请求超时，请稍后重试。") from exc
+            if isinstance(reason, (socket.timeout, TimeoutError)) or "timed out" in str(reason).lower():
+                raise NetworkError("HTTP transport timed out") from exc
             if self.base.startswith("https://api.telegram.org"):
-                raise NetworkError("Telegram Bot API 网络请求失败，请稍后重试。") from exc
+                raise NetworkError("Telegram Bot API network failure") from exc
             raise LocalServiceUnavailable("本机 botnick 服务不可用。") from exc
-        except TimeoutError as exc:
-            raise NetworkError("网络请求超时，请稍后重试。") from exc
-        except OSError as exc:
-            if self.base.startswith("https://api.telegram.org"):
-                raise NetworkError("Telegram Bot API 网络请求失败，请稍后重试。") from exc
-            raise LocalServiceUnavailable("本机 botnick 服务不可用。") from exc
+        try:
+            text = raw.decode("utf-8")
+            data = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise NetworkError(f"HTTP {status}: invalid JSON response ({type(exc).__name__})") from exc
+        if not isinstance(data, dict) or not data:
+            raise NetworkError(f"HTTP {status}: response is not a JSON object")
+        if status >= 500 or status == 408:
+            raise NetworkError(f"HTTP {status}: {data}")
+        if status >= 400:
+            raise LinkBotError(f"HTTP {status}: {data}")
+        return data
 
 
 class TelegramBotApi(JsonHttp):
@@ -206,16 +217,19 @@ class TelegramBotApi(JsonHttp):
         except LinkBotError as exc:
             raise TelegramApiError(f"Telegram Bot API 请求失败：{exc}") from exc
         if result.get("ok") is not True:
-            description = result.get("description") or result.get("error") or "未知错误"
-            raise TelegramApiError(f"Telegram Bot API 请求失败：{description}")
+            raise TelegramApiError(f"Telegram Bot API 请求失败：{result}")
         return result.get("result")
 
     def send(self, chat_id: int, text: str) -> int | None:
-        result = self.call("sendMessage", {"chat_id": chat_id, "text": text}, timeout=30) or {}
-        return int(result.get("message_id")) if result.get("message_id") is not None else None
+        result = self.call("sendMessage", {"chat_id": chat_id, "text": text}, timeout=30)
+        if not isinstance(result, dict) or isinstance(result.get("message_id"), bool) or not isinstance(result.get("message_id"), int):
+            raise NetworkError("Telegram sendMessage returned an invalid result")
+        return result["message_id"]
 
     def edit(self, chat_id: int, message_id: int, text: str) -> None:
-        self.call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text}, timeout=30)
+        result = self.call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text}, timeout=30)
+        if not (isinstance(result, dict) or result is True):
+            raise NetworkError("Telegram editMessageText returned an invalid result")
 
     def set_commands(self, chat_id: int | None = None) -> None:
         """Register the owner-facing menu without exposing credentials."""
@@ -732,6 +746,13 @@ def handle_command(command: str, config: Config, tgdl: TgdlApi, busy: bool, queu
     return None
 
 
+REPLACEABLE_EDIT_ERRORS = (
+    "message to edit not found",  # Telegram confirms the old message is gone.
+    "message can't be edited",  # Telegram confirms this message is immutable.
+    "message_id_invalid",  # Telegram confirms the referenced id is invalid.
+)
+
+
 class ProgressReporter:
     """Own the progress message lifecycle and avoid retries with unknown delivery."""
 
@@ -742,6 +763,9 @@ class ProgressReporter:
         self.last_progress = 0.0
         self.last_progress_text: str | None = None
         self.initial_delivery_unknown = False
+        self.fallback_attempted = False
+        self.replacement_used = False
+        self.locked = False
 
     def start(self, text: str) -> bool:
         try:
@@ -762,8 +786,11 @@ class ProgressReporter:
     def update(self, status: str, force: bool = False) -> bool:
         if force:
             log_event("final " + status)
+        if self.locked:
+            return False
         if self.progress_id is None:
-            if force and not self.initial_delivery_unknown:
+            if force and not self.initial_delivery_unknown and not self.fallback_attempted:
+                self.fallback_attempted = True
                 try:
                     replacement = self.bot.send(self.chat_id, status)
                 except LinkBotError as exc:
@@ -786,12 +813,16 @@ class ProgressReporter:
                 self.last_progress = now
                 self.last_progress_text = status
                 return True
-            log_event("edit failed " + str(exc))
-            # API rejection proves that this edit did not take effect, so a
-            # replacement is safe. Install the new id only after send succeeds.
+            if self.replacement_used or not any(item in str(exc).lower() for item in REPLACEABLE_EDIT_ERRORS):
+                log_event("edit not replaceable " + str(exc))
+                return False
+            self.replacement_used = True
+            self.fallback_attempted = True
+            # This whitelist proves that the old message cannot be edited.
             try:
                 replacement = self.bot.send(self.chat_id, status)
             except LinkBotError as send_exc:
+                self.locked = True
                 log_event("progress replacement failed " + str(send_exc))
                 return False
             if replacement is not None:
@@ -799,10 +830,13 @@ class ProgressReporter:
                 self.last_progress = now
                 self.last_progress_text = status
                 log_event("progress replacement sent")
+            else:
+                self.locked = True
             return False
         except NetworkError as exc:
             # Edit delivery is unknown after a transport failure. A replacement
             # could duplicate a message that Telegram already edited.
+            self.locked = True
             log_event("edit outcome unknown " + str(exc))
             return False
         self.last_progress = now

@@ -386,7 +386,7 @@ class LinkTransfer:
             if result.get("success") is not True or int(result.get("count") or 0) != len(rows):
                 raise LinkBotError("整组转存未完成。")
             if result.get("method") == "upload_album_fallback":
-                result_text = f"⚠️ Telegram 拒绝成组媒体，已自动逐个上传成功，共 {len(rows)} 个媒体。"
+                result_text = f"⚠️ Telegram 拒绝原始相册，已按兼容媒体类型分组并补发成功，共 {len(rows)} 个媒体。"
             else:
                 result_text = f"✅ 转存成功，已保持相册分组，共 {len(rows)} 个媒体。"
             self._report(progress, result_text)

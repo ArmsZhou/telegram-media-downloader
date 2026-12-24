@@ -709,6 +709,9 @@ func (a *App) handleManualForwardGroup(w http.ResponseWriter, r *http.Request) {
 	type albumRow struct {
 		id, messageID       int64
 		groupID, name, path string
+		mime                string
+		width, height       int
+		durationMs          int64
 	}
 	rows := make([]albumRow, 0, len(body.IDs))
 	for _, id := range body.IDs {
@@ -718,7 +721,7 @@ func (a *App) handleManualForwardGroup(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[id] = true
 		var row albumRow
-		if err := a.db.Reader.QueryRowContext(r.Context(), `SELECT id,CAST(message_id AS INTEGER),group_id,file_name,COALESCE(file_path,'') FROM downloads WHERE id=? AND status='completed'`, id).Scan(&row.id, &row.messageID, &row.groupID, &row.name, &row.path); err != nil {
+		if err := a.db.Reader.QueryRowContext(r.Context(), `SELECT id,CAST(message_id AS INTEGER),group_id,file_name,COALESCE(file_path,''),COALESCE(telegram_mime,''),COALESCE(media_width,0),COALESCE(media_height,0),COALESCE(media_duration_ms,0) FROM downloads WHERE id=? AND status='completed'`, id).Scan(&row.id, &row.messageID, &row.groupID, &row.name, &row.path, &row.mime, &row.width, &row.height, &row.durationMs); err != nil {
 			writeJSONError(w, http.StatusNotFound, "download not found")
 			return
 		}
@@ -776,7 +779,14 @@ func (a *App) handleManualForwardGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		opened = append(opened, file)
-		files = append(files, telegram.SendFileRequest{Destination: body.Destination, Name: row.name, Size: info.Size(), Body: file, Caption: body.Caption})
+		files = append(files, telegram.SendFileRequest{
+			Destination: body.Destination,
+			Name:        row.name,
+			Size:        info.Size(),
+			Body:        file,
+			Facts:       telegram.MediaFacts{Mime: row.mime, Width: row.width, Height: row.height, DurationMs: row.durationMs},
+			Caption:     body.Caption,
+		})
 	}
 	fileSizes := make([]int64, len(files))
 	var totalBytes int64

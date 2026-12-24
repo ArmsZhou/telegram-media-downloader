@@ -199,6 +199,16 @@ class LinkBotTests(unittest.TestCase):
         self.assertTrue(result["success"])
         self.assertGreaterEqual(len(status_calls), 1)
 
+    def test_upload_budget_is_not_capped_at_thirty_minutes(self):
+        fake = FakeTgdl(grouped_count=2, rows=[
+            {"id": 9, "group_id": "-100123", "message_id": 43, "size": 1_000_000_000},
+            {"id": 10, "group_id": "-100123", "message_id": 44, "size": 1_000_000_000},
+        ])
+        cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=1)
+        result = LinkTransfer(cfg, fake).process("https://t.me/c/123/44")
+        self.assertIn("转存成功", result)
+        self.assertGreater(fake.albums[0][2], 1800.0)
+
     def test_upload_wait_fails_after_inactivity(self):
         api = TgdlApi.__new__(TgdlApi)
         api.ensure_login = lambda: None

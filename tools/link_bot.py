@@ -225,17 +225,13 @@ class TgdlApi(JsonHttp):
         worker = threading.Thread(target=submit, name="tgdl-album-submit", daemon=True)
         worker.start()
         started = time.monotonic()
-        deadline = started + max(60.0, timeout)
         last_status = ""
         last_bytes = 0
         last_media = 0
         last_progress = started
         last_time = started
         while worker.is_alive():
-            now = time.monotonic()
-            if now >= deadline:
-                break
-            if now - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
+            if time.monotonic() - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
                 break
             try:
                 state = self.request("GET", "/api/forward-queue/group/status?progressId=" + urllib.parse.quote(progress_id), timeout=10)
@@ -350,7 +346,7 @@ class LinkTransfer:
             total_bytes = sum(_int_field(row, "size", "fileSize", "file_size") or 0 for row in rows)
             # Large videos need a longer HTTP context. Keep a bounded but
             # size-aware budget so the server is not canceled mid-upload.
-            upload_timeout = max(self.config.download_timeout + 120, min(1800.0, total_bytes / 500_000.0 + 180.0))
+            upload_timeout = max(self.config.download_timeout + 120, total_bytes / 500_000.0 + 180.0)
             result = self.tgdl.forward_group(ids, self.config.target_id, upload_timeout, lambda status: self._report(progress, status))
             if result.get("success") is not True or int(result.get("count") or 0) != len(rows):
                 raise LinkBotError("整组转存未完成。")

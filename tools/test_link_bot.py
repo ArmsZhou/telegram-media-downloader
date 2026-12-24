@@ -1,3 +1,4 @@
+import io
 import threading
 import time
 import unittest
@@ -116,6 +117,18 @@ class LinkBotTests(unittest.TestCase):
         http.opener = FailingOpener()
         with self.assertRaisesRegex(LinkBotError, "本机 botnick 服务不可用"):
             http.request("GET", "/health")
+
+    def test_http_error_keeps_telegram_description(self):
+        http = JsonHttp("https://api.telegram.org")
+        response = io.BytesIO(b'{"ok":false,"description":"Bad Request: message is not modified"}')
+
+        class FailingOpener:
+            def open(self, request, timeout=30):
+                raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, response)
+
+        http.opener = FailingOpener()
+        with self.assertRaisesRegex(LinkBotError, "message is not modified"):
+            http.request("POST", "/bot/test/editMessageText", {})
 
     def test_telegram_api_error_keeps_description(self):
         api = TelegramBotApi("test-token")

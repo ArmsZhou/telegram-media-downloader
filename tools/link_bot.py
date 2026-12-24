@@ -163,7 +163,7 @@ class JsonHttp:
         except urllib.error.HTTPError as exc:
             try:
                 data = json.loads(exc.read().decode("utf-8"))
-                detail = data.get("error", f"HTTP {exc.code}")
+                detail = data.get("error") or data.get("description") or data.get("message") or f"HTTP {exc.code}"
             except Exception:
                 detail = f"HTTP {exc.code}"
             raise LinkBotError(str(detail)) from exc
@@ -741,14 +741,17 @@ def run() -> None:
             active = True
         progress_id: int | None = None
         last_progress = 0.0
+        last_progress_text: str | None = None
         try:
             try:
-                progress_id = bot.send(config.owner_id, "已开始处理队列任务，正在下载并转存。")
+                initial_progress = "已开始处理队列任务，正在下载并转存。"
+                progress_id = bot.send(config.owner_id, initial_progress)
+                last_progress_text = initial_progress
             except LinkBotError:
                 pass
 
             def update_progress(status: str, force: bool = False) -> bool:
-                nonlocal last_progress, progress_id
+                nonlocal last_progress, last_progress_text, progress_id
                 if force:
                     log_event("final " + status)
                 if progress_id is None:
@@ -758,16 +761,28 @@ def run() -> None:
                 now = time.monotonic()
                 if not force and now - last_progress < 2.0:
                     return True
+                if status == last_progress_text:
+                    # Telegram returns HTTP 400 for editMessageText when the
+                    # text is unchanged.  A forced final report commonly
+                    # repeats the last progress line, so skip the no-op edit.
+                    last_progress = now
+                    return True
                 try:
                     bot.edit(config.owner_id, progress_id, status)
                     last_progress = now
+                    last_progress_text = status
                     return True
                 except LinkBotError as exc:
+                    if "message is not modified" in str(exc).lower():
+                        last_progress = now
+                        last_progress_text = status
+                        return True
                     log_event("edit failed " + str(exc))
                     replacement = safe_send(status)
                     if replacement is not None:
                         progress_id = replacement
                         last_progress = now
+                        last_progress_text = status
                         log_event("progress replacement sent")
                     return False
 

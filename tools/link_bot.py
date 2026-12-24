@@ -67,6 +67,13 @@ def human_bytes(value: int) -> str:
     return f"{amount:.1f} GB"
 
 
+def display_name(value: str, limit: int = 64) -> str:
+    name = str(value or "当前媒体").replace("\n", " ").strip()
+    if len(name) <= limit:
+        return name
+    return name[: limit - 1] + "…"
+
+
 class LinkBotError(RuntimeError):
     pass
 
@@ -209,7 +216,7 @@ class TgdlApi(JsonHttp):
         self.ensure_login()
         return self.request("POST", "/api/forward-queue", {"ids": download_ids, "destination": destination}, timeout=30)
 
-    def forward_group(self, download_ids: list[int], destination: str, timeout: float, progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+    def forward_group(self, download_ids: list[int], destination: str, timeout: float, progress: Callable[[str], None] | None = None, file_names: list[str] | None = None) -> dict[str, Any]:
         """Send a downloaded media group as one Telegram album."""
         self.ensure_login()
         progress_id = str(time.time_ns())
@@ -235,6 +242,9 @@ class TgdlApi(JsonHttp):
         last_media = 0
         last_progress = started
         last_time = started
+        names = [display_name(name) for name in (file_names or [])]
+        if len(names) < len(download_ids):
+            names.extend(f"媒体 {index + 1}" for index in range(len(names), len(download_ids)))
         while worker.is_alive():
             if time.monotonic() - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
                 break
@@ -259,13 +269,24 @@ class TgdlApi(JsonHttp):
                     speed = max(0, aggregate - previous_bytes) / elapsed
                     last_time = now
                     if total_bytes > 0:
-                        text = f"正在上传第 {current}/{total} 个媒体：{human_bytes(speed)}/s，已上传 {human_bytes(aggregate)}/{human_bytes(total_bytes)}（{aggregate * 100 // total_bytes}%）"
+                        percent = aggregate * 100 // total_bytes
                     else:
-                        text = f"正在上传第 {current}/{total} 个媒体：{human_bytes(speed)}/s，当前文件 {uploaded * 100 // size}%"
+                        percent = uploaded * 100 // size
+                    lines = [f"📤 上传相册 · {min(current, total)}/{total} 个媒体 · {human_bytes(int(speed))}/s"]
+                    for index, name in enumerate(names[:total], start=1):
+                        if index < current:
+                            lines.append(f"✅ {name} · 已完成")
+                        elif index == current:
+                            current_percent = uploaded * 100 // size
+                            lines.append(f"⬆️ {name} · {current_percent}% · {human_bytes(uploaded)}/{human_bytes(size)}")
+                        else:
+                            lines.append(f"⏳ {name} · 等待上传")
+                    lines.append(f"总进度 {human_bytes(aggregate)}/{human_bytes(total_bytes)}（{percent}%）")
+                    text = "\n".join(lines)
                 elif stage == "complete":
-                    text = f"整组上传完成 {total}/{total}，正在确认频道回执。"
+                    text = f"✅ 整组上传完成 {total}/{total}，正在确认频道回执。"
                 else:
-                    text = f"正在转存整组 {current}/{total} 个媒体。"
+                    text = f"📤 正在准备整组上传 {current}/{total} 个媒体。"
                 if text != last_status and progress is not None:
                     progress(text)
                     last_status = text
@@ -334,7 +355,7 @@ class LinkTransfer:
             for value in (accepted.get("groupedMessageIds") or [])
             if str(value).isdigit() and int(value) > 0
         }
-        self._report(progress, f"正在下载 0/{grouped_count} 个媒体。")
+        self._report(progress, f"📥 下载相册 · 0/{grouped_count} 个媒体。")
         rows = self._find_downloads(link, before, grouped_count, started, progress, grouped_message_ids)
         if not rows:
             raise LinkBotError("下载完成但没有找到新的媒体记录。")
@@ -352,10 +373,17 @@ class LinkTransfer:
             # Large videos need a longer HTTP context. Keep a bounded but
             # size-aware budget so the server is not canceled mid-upload.
             upload_timeout = max(self.config.download_timeout + 120, total_bytes / 500_000.0 + 180.0)
-            result = self.tgdl.forward_group(ids, self.config.target_id, upload_timeout, lambda status: self._report(progress, status))
+            file_names = [_text_field(row, "name", "fileName", "file_name") for row in rows]
+            result = self.tgdl.forward_group(
+                ids,
+                self.config.target_id,
+                upload_timeout,
+                lambda status: self._report(progress, status),
+                file_names,
+            )
             if result.get("success") is not True or int(result.get("count") or 0) != len(rows):
                 raise LinkBotError("整组转存未完成。")
-            result_text = f"转存成功，已保持相册分组，共 {len(rows)} 个媒体。"
+            result_text = f"✅ 转存成功，已保持相册分组，共 {len(rows)} 个媒体。"
             self._report(progress, result_text)
             return result_text
         self.tgdl.enqueue_forward(ids, self.config.target_id)
@@ -452,9 +480,22 @@ class LinkTransfer:
                             total_bytes = downloaded_bytes + active_total
                             percent = min(100, aggregate_bytes * 100 // total_bytes) if total_bytes else 0
                             current_name = next((value[4] for value in matched_active if value[4]), "当前媒体")
+                            lines = [f"📥 下载相册 · {min(len(candidates) + 1, grouped_count)}/{grouped_count} 个媒体 · {human_bytes(int(speed))}/s"]
+                            for row in candidates:
+                                lines.append(f"✅ {display_name(_text_field(row, 'name', 'fileName', 'file_name'))} · 已完成")
+                            for value in matched_active:
+                                active_name = display_name(value[4] or "当前媒体")
+                                active_received = value[1] or 0
+                                active_size = value[2] or 0
+                                active_percent = min(100, active_received * 100 // active_size) if active_size else 0
+                                lines.append(f"⬇️ {active_name} · {active_percent}% · {human_bytes(active_received)}/{human_bytes(active_size)}")
+                            remaining = max(0, grouped_count - len(candidates) - len(matched_active))
+                            for index in range(remaining):
+                                lines.append(f"⏳ 媒体 {len(candidates) + len(matched_active) + index + 1} · 等待下载")
+                            lines.append(f"总进度 {human_bytes(aggregate_bytes)}/{human_bytes(total_bytes)}（{percent}%）")
                             self._report(
                                 progress,
-                                f"正在下载第 {min(len(candidates) + 1, grouped_count)}/{grouped_count} 个媒体：{current_name}，{human_bytes(int(speed))}/s，已下载 {human_bytes(aggregate_bytes)}/{human_bytes(total_bytes)}（{percent}%）。",
+                                "\n".join(lines),
                             )
                 except LinkBotError:
                     pass
@@ -473,7 +514,7 @@ class LinkTransfer:
                     return complete
             if len(candidates) != last_count:
                 last_count = len(candidates)
-                self._report(progress, f"正在下载 {min(last_count, grouped_count)}/{grouped_count} 个媒体。")
+                self._report(progress, f"📥 下载相册 · {min(last_count, grouped_count)}/{grouped_count} 个媒体。")
             linked_present = any(
                 (_int_field(row, "messageId", "message_id") or 0) == link.message_id
                 for row in candidates

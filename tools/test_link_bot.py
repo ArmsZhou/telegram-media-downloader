@@ -30,7 +30,7 @@ class FakeTgdl:
         self.forwarded.append((list(download_ids), destination))
         return {"success": True, "queued": len(download_ids)}
 
-    def forward_group(self, download_ids, destination, timeout, progress=None):
+    def forward_group(self, download_ids, destination, timeout, progress=None, file_names=None):
         self.albums.append((list(download_ids), destination, timeout))
         return {"success": True, "count": len(download_ids), "method": "upload_album"}
 
@@ -112,7 +112,7 @@ class LinkBotTests(unittest.TestCase):
         ])
         cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=1)
         result = LinkTransfer(cfg, fake).process("https://t.me/c/123/44")
-        self.assertEqual(result, "转存成功，已保持相册分组，共 3 个媒体。")
+        self.assertEqual(result, "✅ 转存成功，已保持相册分组，共 3 个媒体。")
         self.assertEqual(fake.albums[0][:2], ([9, 10, 11], "-100999"))
 
     def test_rejects_album_larger_than_telegram_limit(self):
@@ -141,7 +141,7 @@ class LinkBotTests(unittest.TestCase):
         ])
         cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=1)
         result = LinkTransfer(cfg, fake).process("https://t.me/c/123/44")
-        self.assertEqual(result, "转存成功，已保持相册分组，共 2 个媒体。")
+        self.assertEqual(result, "✅ 转存成功，已保持相册分组，共 2 个媒体。")
         self.assertEqual(fake.albums[0][:2], ([9, 10], "-100999"))
 
     def test_media_group_entry_without_media_row(self):
@@ -154,7 +154,7 @@ class LinkBotTests(unittest.TestCase):
         ])
         cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=1)
         result = LinkTransfer(cfg, fake).process("https://t.me/c/123/8344")
-        self.assertEqual(result, "转存成功，已保持相册分组，共 5 个媒体。")
+        self.assertEqual(result, "✅ 转存成功，已保持相册分组，共 5 个媒体。")
         self.assertEqual(fake.albums[0][:2], ([20, 21, 22, 23, 24], "-100999"))
 
     def test_download_wait_allows_progress_after_initial_poll(self):
@@ -183,7 +183,7 @@ class LinkBotTests(unittest.TestCase):
             def queue_snapshot(self):
                 self.active_polls += 1
                 if self.active_polls <= 3:
-                    return {"active": [{"groupId": "-100123", "messageId": 44, "received": self.active_polls * 10, "total": 100, "progress": self.active_polls * 10}]}
+                    return {"active": [{"groupId": "-100123", "messageId": 44, "fileName": "big-video.m4v", "received": self.active_polls * 10, "total": 100, "progress": self.active_polls * 10}]}
                 return {"active": []}
 
         progress = []
@@ -191,7 +191,8 @@ class LinkBotTests(unittest.TestCase):
         with patch("link_bot.DOWNLOAD_INACTIVITY_TIMEOUT", 0.01):
             rows = transfer._find_downloads(parse_message_link("https://t.me/c/123/44"), set(), 1, time.monotonic(), progress.append)
         self.assertEqual([row["id"] for row in rows], [9])
-        self.assertTrue(any("已下载" in text and "/s" in text for text in progress))
+        self.assertTrue(any("总进度" in text and "/s" in text for text in progress))
+        self.assertTrue(any("big-video.m4v" in text for text in progress))
 
     def test_download_wait_fails_after_inactivity(self):
         class EmptyTgdl(FakeTgdl):

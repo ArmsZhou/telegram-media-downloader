@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -636,7 +637,7 @@ HELP_TEXT = """可用命令：
 /manage  打开管理入口
 /clear   删除媒体、缩略图和下载记录
 
-发送 t.me 或 telegram.me 的消息链接即可开始转存。Bot 只接受本人的私聊。"""
+发送 t.me 或 telegram.me 的消息链接即可开始转存。多条链接会按顺序排队，Bot 只接受本人的私聊。"""
 
 
 def _command_name(text: str) -> str:
@@ -644,7 +645,7 @@ def _command_name(text: str) -> str:
     return text.strip().split(maxsplit=1)[0].split("@", 1)[0].lower()
 
 
-def handle_command(command: str, config: Config, tgdl: TgdlApi, busy: bool) -> str | None:
+def handle_command(command: str, config: Config, tgdl: TgdlApi, busy: bool, queued: int = 0) -> str | None:
     """Return a user-facing response for a supported command."""
     name = _command_name(command)
     if name == "/start":
@@ -682,7 +683,7 @@ def handle_command(command: str, config: Config, tgdl: TgdlApi, busy: bool) -> s
             queue = tgdl.queue_snapshot()
             active = len(queue.get("active") or [])
             pending = len(queue.get("pending") or queue.get("queued") or [])
-            return f"{prefix}\n下载记录：{downloads} 条\n下载中：{active} 条\n队列等待：{pending} 条"
+            return f"{prefix}\nBot 待处理：{queued} 条\n下载记录：{downloads} 条\n下载中：{active} 条\n后台队列等待：{pending} 条"
         except LinkBotError as exc:
             return f"{prefix}\n暂时无法读取 botnick 状态：{exc}"
     return None
@@ -694,7 +695,10 @@ def run() -> None:
     tgdl = TgdlApi(config.dashboard_url, config.dashboard_password)
     transfer = LinkTransfer(config, tgdl)
     offset = 0
-    busy = threading.Lock()
+    pending: queue.Queue[tuple[str, str]] = queue.Queue()
+    state_lock = threading.Lock()
+    active = False
+    inflight_links: set[str] = set()
     completed_links = load_completed_links()
     def safe_send(text: str) -> int | None:
         try:
@@ -712,7 +716,69 @@ def run() -> None:
     except LinkBotError as exc:
         # Menu registration is helpful but must not prevent local transfers.
         log_event("command menu registration failed " + str(exc))
-    safe_send("转存 Bot 已启动，只接受本人的私聊链接。发送 /help 查看命令。")
+    safe_send("转存 Bot 已启动，只接受本人的私聊链接。多条链接会按顺序排队，发送 /help 查看命令。")
+
+    def process_one(text: str, link_key: str) -> None:
+        nonlocal active
+        with state_lock:
+            active = True
+        progress_id: int | None = None
+        last_progress = 0.0
+        try:
+            try:
+                progress_id = bot.send(config.owner_id, "已开始处理队列任务，正在下载并转存。")
+            except LinkBotError:
+                pass
+
+            def update_progress(status: str, force: bool = False) -> bool:
+                nonlocal last_progress, progress_id
+                if force:
+                    log_event("final " + status)
+                if progress_id is None:
+                    if force:
+                        safe_send(status)
+                    return False
+                now = time.monotonic()
+                if not force and now - last_progress < 2.0:
+                    return True
+                try:
+                    bot.edit(config.owner_id, progress_id, status)
+                    last_progress = now
+                    return True
+                except LinkBotError as exc:
+                    log_event("edit failed " + str(exc))
+                    replacement = safe_send(status)
+                    if replacement is not None:
+                        progress_id = replacement
+                        last_progress = now
+                        log_event("progress replacement sent")
+                    return False
+
+            result = transfer.process(text, update_progress)
+            if link_key:
+                with state_lock:
+                    completed_links.add(link_key)
+                    inflight_links.discard(link_key)
+                    save_completed_links(completed_links)
+            update_progress(result, force=True)
+        except (LinkBotError, ValueError) as exc:
+            log_event("transfer error " + str(exc))
+            with state_lock:
+                inflight_links.discard(link_key)
+            update_progress(f"转存失败：{exc}", force=True)
+            if progress_id is None:
+                safe_send(str(exc))
+        finally:
+            with state_lock:
+                active = False
+            pending.task_done()
+
+    def worker() -> None:
+        while True:
+            text, link_key = pending.get()
+            process_one(text, link_key)
+
+    threading.Thread(target=worker, name="link-transfer-worker", daemon=True).start()
     while True:
         try:
             updates = bot.call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message"]}, timeout=35)
@@ -729,7 +795,9 @@ def run() -> None:
             text = str(message.get("text", "")).strip()
             log_event("received update=" + str(update.get("update_id", "?")) + " kind=" + ("command" if text.startswith("/") else "link" if text else "other"))
             if text.startswith("/"):
-                response = handle_command(text, config, tgdl, busy.locked())
+                with state_lock:
+                    busy = bool(inflight_links)
+                response = handle_command(text, config, tgdl, busy, pending.qsize())
                 if response is not None:
                     safe_send(response)
                 else:
@@ -742,60 +810,28 @@ def run() -> None:
                 link_key = f"{parsed_link.chat_ref}:{parsed_link.message_id}:{config.target_id}"
             except LinkBotError:
                 link_key = ""
-            if link_key and link_key in completed_links:
+            with state_lock:
+                already_completed = bool(link_key and link_key in completed_links)
+            if already_completed:
                 safe_send("这条链接已完成转存，已跳过重复请求。")
                 log_event("duplicate skipped")
                 continue
-            if not busy.acquire(blocking=False):
-                safe_send("上一条链接仍在处理中，请稍候。")
+            if not link_key:
+                safe_send("请发送一条有效的 t.me 或 telegram.me 消息链接。")
                 continue
-            progress_id: int | None = None
-            last_progress = 0.0
-            try:
-                try:
-                    progress_id = bot.send(config.owner_id, "已收到链接，正在下载并转存。")
-                except LinkBotError:
-                    pass
-
-                def update_progress(status: str, force: bool = False) -> bool:
-                    nonlocal last_progress, progress_id
-                    if force:
-                        log_event("final " + status)
-                    if progress_id is None:
-                        if force:
-                            safe_send(status)
-                        return False
-                    now = time.monotonic()
-                    if not force and now - last_progress < 2.0:
-                        return True
-                    try:
-                        bot.edit(config.owner_id, progress_id, status)
-                        last_progress = now
-                        return True
-                    except LinkBotError as exc:
-                        # If Telegram rejects an edit, immediately replace the
-                        # progress message. Future updates target the new ID,
-                        # so one stale message cannot freeze live progress.
-                        log_event("edit failed " + str(exc))
-                        replacement = safe_send(status)
-                        if replacement is not None:
-                            progress_id = replacement
-                            last_progress = now
-                            log_event("progress replacement sent")
-                        return False
-
-                result = transfer.process(text, update_progress)
-                if link_key:
-                    completed_links.add(link_key)
-                    save_completed_links(completed_links)
-                update_progress(result, force=True)
-            except (LinkBotError, ValueError) as exc:
-                log_event("transfer error " + str(exc))
-                update_progress(f"转存失败：{exc}", force=True)
-                if progress_id is None:
-                    safe_send(str(exc))
-            finally:
-                busy.release()
+            with state_lock:
+                already_queued = link_key in inflight_links
+                if not already_queued:
+                    inflight_links.add(link_key)
+                    position = len(inflight_links)
+            if already_queued:
+                safe_send("这条链接已经在队列中，已跳过重复请求。")
+                continue
+            pending.put((text, link_key))
+            if position == 1:
+                safe_send("已加入队列，马上开始处理。")
+            else:
+                safe_send(f"已加入队列，前面还有 {position - 1} 条任务。")
 
 
 if __name__ == "__main__":

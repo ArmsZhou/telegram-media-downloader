@@ -77,6 +77,9 @@ type SendFilesRequest struct {
 	// Progress receives confirmed Telegram upload bytes for each file. Index is
 	// zero-based and callbacks are best-effort diagnostics only.
 	Progress func(index int, uploaded, total int64)
+	// Fallback is called when Telegram rejects the album container and the
+	// sender switches to one-message-at-a-time delivery.
+	Fallback func()
 }
 
 // ErrForwardCaptionUnresolved reports that Telegram accepted the forward but
@@ -222,6 +225,13 @@ func (s *fileSender) editForwardedCaption(ctx context.Context, destination tg.In
 }
 
 func (s *fileSender) deleteForwarded(ctx context.Context, peer tg.InputPeerClass, messageID int) error {
+	return s.deleteForwardedMany(ctx, peer, []int{messageID})
+}
+
+func (s *fileSender) deleteForwardedMany(ctx context.Context, peer tg.InputPeerClass, messageIDs []int) error {
+	if len(messageIDs) == 0 {
+		return nil
+	}
 	var channel tg.InputChannelClass
 	switch channelPeer := peer.(type) {
 	case *tg.InputPeerChannel:
@@ -236,7 +246,7 @@ func (s *fileSender) deleteForwarded(ctx context.Context, peer tg.InputPeerClass
 		if !ok {
 			return errors.New("Telegram API does not support deleting channel messages")
 		}
-		_, err := deleter.ChannelsDeleteMessages(ctx, &tg.ChannelsDeleteMessagesRequest{Channel: channel, ID: []int{messageID}})
+		_, err := deleter.ChannelsDeleteMessages(ctx, &tg.ChannelsDeleteMessagesRequest{Channel: channel, ID: append([]int(nil), messageIDs...)})
 		return err
 	}
 	deleter, ok := s.api.(interface {
@@ -245,7 +255,7 @@ func (s *fileSender) deleteForwarded(ctx context.Context, peer tg.InputPeerClass
 	if !ok {
 		return errors.New("Telegram API does not support deleting forwarded messages")
 	}
-	_, err := deleter.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{Revoke: true, ID: []int{messageID}})
+	_, err := deleter.MessagesDeleteMessages(ctx, &tg.MessagesDeleteMessagesRequest{Revoke: true, ID: append([]int(nil), messageIDs...)})
 	return err
 }
 
@@ -332,9 +342,161 @@ func (s *fileSender) sendMany(ctx context.Context, req SendFilesRequest) ([]int,
 	}
 	updates, err := api.MessagesSendMultiMedia(ctx, &tg.MessagesSendMultiMediaRequest{Peer: peer, ReplyTo: forwardTopicReply(req.TopicID), MultiMedia: items, Noforwards: req.Protect})
 	if err != nil {
+		if isMediaInvalid(err) {
+			if req.Fallback != nil {
+				req.Fallback()
+			}
+			return s.sendAlbumIndividually(ctx, peer, req, items)
+		}
 		return nil, err
 	}
 	return sentMessageIDs(updates, randomIDs), nil
+}
+
+func isMediaInvalid(err error) bool {
+	return tgerr.Is(err, "MEDIA_INVALID") || strings.Contains(strings.ToUpper(err.Error()), "MEDIA_INVALID")
+}
+
+func (s *fileSender) sendAlbumIndividually(ctx context.Context, peer tg.InputPeerClass, req SendFilesRequest, items []tg.InputSingleMedia) ([]int, error) {
+	// Probe each uploaded reference once so we can identify the media Telegram
+	// rejects. Successful probes are removed before the compatible references
+	// are sent back as one album.
+	valid := make([]int, 0, len(items))
+	invalid := make([]int, 0)
+	probes := make([]int, 0, len(items))
+	for index, item := range items {
+		id, err := s.sendOneUploadedMedia(ctx, peer, req, index, item)
+		if err != nil {
+			invalid = append(invalid, index)
+			continue
+		}
+		valid = append(valid, index)
+		probes = append(probes, id)
+	}
+	if cleanupErr := s.deleteForwardedMany(ctx, peer, probes); cleanupErr != nil {
+		// Keep successful probes as individual deliveries when Telegram refuses
+		// their cleanup. This avoids creating duplicates while still retrying
+		// media that failed the probe.
+		ids, err := s.sendIndividualIndexes(ctx, peer, req, items, invalid)
+		if err != nil {
+			return append(probes, ids...), fmt.Errorf("清理逐个上传探测消息失败：%v；%w", cleanupErr, err)
+		}
+		return append(probes, ids...), fmt.Errorf("清理逐个上传探测消息失败：%v", cleanupErr)
+	}
+
+	sentIDs := make([]int, 0, len(items))
+	if len(valid) >= 2 {
+		groupItems := make([]tg.InputSingleMedia, 0, len(valid))
+		groupIndexes := make([]int, 0, len(valid))
+		for _, index := range valid {
+			item := items[index]
+			var random [8]byte
+			if _, err := rand.Read(random[:]); err != nil {
+				invalid = append(invalid, index)
+				continue
+			}
+			item.RandomID = int64(binary.LittleEndian.Uint64(random[:]))
+			groupItems = append(groupItems, item)
+			groupIndexes = append(groupIndexes, index)
+		}
+		if len(groupItems) >= 2 {
+			api, ok := s.api.(interface {
+				MessagesSendMultiMedia(context.Context, *tg.MessagesSendMultiMediaRequest) (tg.UpdatesClass, error)
+			})
+			if ok {
+				updates, err := api.MessagesSendMultiMedia(ctx, &tg.MessagesSendMultiMediaRequest{Peer: peer, ReplyTo: forwardTopicReply(req.TopicID), MultiMedia: groupItems, Noforwards: req.Protect})
+				if err == nil {
+					sentIDs = append(sentIDs, sentMessageIDs(updates, inputRandomIDs(groupItems))...)
+					if len(sentIDs) == len(groupItems) && req.Progress != nil {
+						for _, index := range groupIndexes {
+							req.Progress(index, req.Files[index].Size, req.Files[index].Size)
+						}
+					}
+				} else {
+					invalid = append(invalid, valid...)
+				}
+			} else {
+				invalid = append(invalid, valid...)
+			}
+		} else {
+			invalid = append(invalid, valid...)
+		}
+	} else {
+		invalid = append(invalid, valid...)
+	}
+
+	remaining := make([]int, 0, len(invalid))
+	seen := map[int]bool{}
+	for _, index := range invalid {
+		if !seen[index] {
+			seen[index] = true
+			remaining = append(remaining, index)
+		}
+	}
+	individualIDs, err := s.sendIndividualIndexes(ctx, peer, req, items, remaining)
+	sentIDs = append(sentIDs, individualIDs...)
+	if err != nil {
+		return sentIDs, err
+	}
+	return sentIDs, nil
+}
+
+func inputRandomIDs(items []tg.InputSingleMedia) []int64 {
+	ids := make([]int64, len(items))
+	for index, item := range items {
+		ids[index] = item.RandomID
+	}
+	return ids
+}
+
+func (s *fileSender) sendIndividualIndexes(ctx context.Context, peer tg.InputPeerClass, req SendFilesRequest, items []tg.InputSingleMedia, indexes []int) ([]int, error) {
+	sentIDs := make([]int, 0, len(indexes))
+	failures := make([]string, 0)
+	for _, index := range indexes {
+		id, err := s.sendOneUploadedMedia(ctx, peer, req, index, items[index])
+		if err != nil {
+			name := fmt.Sprintf("媒体 %d", index+1)
+			if index < len(req.Files) && req.Files[index].Name != "" {
+				name = req.Files[index].Name
+			}
+			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
+			continue
+		}
+		sentIDs = append(sentIDs, id)
+		if req.Progress != nil && index < len(req.Files) {
+			req.Progress(index, req.Files[index].Size, req.Files[index].Size)
+		}
+	}
+	if len(failures) > 0 {
+		return sentIDs, fmt.Errorf("逐个上传部分失败：%d/%d。%s", len(failures), len(indexes), strings.Join(failures, "; "))
+	}
+	return sentIDs, nil
+}
+
+func (s *fileSender) sendOneUploadedMedia(ctx context.Context, peer tg.InputPeerClass, req SendFilesRequest, index int, item tg.InputSingleMedia) (int, error) {
+	api, ok := s.api.(interface {
+		MessagesSendMedia(context.Context, *tg.MessagesSendMediaRequest) (tg.UpdatesClass, error)
+	})
+	if !ok {
+		return 0, errors.New("Telegram API does not support individual media uploads")
+	}
+	var random [8]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return 0, err
+	}
+	randomID := int64(binary.LittleEndian.Uint64(random[:]))
+	updates, err := api.MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
+		Peer: peer, ReplyTo: forwardTopicReply(req.TopicID), Media: item.Media,
+		Message: item.Message, Entities: item.Entities, RandomID: randomID, Noforwards: req.Protect,
+	})
+	if err != nil {
+		return 0, err
+	}
+	id := sentMessageID(updates, randomID)
+	if id <= 0 {
+		return 0, errors.New("Telegram 未返回消息号")
+	}
+	return id, nil
 }
 
 type uploadProgressFunc func(uploader.ProgressState) error

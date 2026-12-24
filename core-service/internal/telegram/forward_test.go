@@ -23,6 +23,11 @@ type fakeForwardAPI struct {
 	deletedChannel []*tg.ChannelsDeleteMessagesRequest
 	editErr        error
 	deleteErr      error
+	albumErr       error
+	albumFailures  int
+	albumCalls     int
+	sendCalls      int
+	sendFailures   map[int]error
 	mu             sync.Mutex
 	created        int
 	dialogs        int
@@ -60,8 +65,26 @@ func (f *fakeForwardAPI) MessagesGetDialogs(context.Context, *tg.MessagesGetDial
 	return &tg.MessagesDialogs{}, nil
 }
 func (f *fakeForwardAPI) MessagesSendMedia(_ context.Context, r *tg.MessagesSendMediaRequest) (tg.UpdatesClass, error) {
+	f.sendCalls++
+	if err := f.sendFailures[f.sendCalls]; err != nil {
+		return nil, err
+	}
 	f.sent = append(f.sent, r)
 	return &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateMessageID{ID: 900 + len(f.sent), RandomID: r.RandomID}}}, nil
+}
+func (f *fakeForwardAPI) MessagesSendMultiMedia(_ context.Context, r *tg.MessagesSendMultiMediaRequest) (tg.UpdatesClass, error) {
+	f.albumCalls++
+	if f.albumErr != nil && f.albumCalls <= f.albumFailures {
+		return nil, f.albumErr
+	}
+	updates := make([]tg.UpdateClass, 0, len(r.MultiMedia))
+	for index, item := range r.MultiMedia {
+		updates = append(updates, &tg.UpdateMessageID{ID: 1000 + index, RandomID: item.RandomID})
+	}
+	return &tg.Updates{Updates: updates}, nil
+}
+func (f *fakeForwardAPI) MessagesUploadMedia(_ context.Context, _ *tg.MessagesUploadMediaRequest) (tg.MessageMediaClass, error) {
+	return &tg.MessageMediaDocument{Document: &tg.Document{ID: int64(100 + f.uploaded.Len()), AccessHash: 1}}, nil
 }
 func (f *fakeForwardAPI) MessagesForwardMessages(_ context.Context, r *tg.MessagesForwardMessagesRequest) (tg.UpdatesClass, error) {
 	f.forwards = append(f.forwards, r)
@@ -126,6 +149,59 @@ func TestSendFileUploadsToSavedMessagesWithCaption(t *testing.T) {
 	}
 	if req.Message != "hello\n\n📌 Source: Chat" || len(req.Entities) != 1 {
 		t.Fatalf("caption=%q entities=%v", req.Message, req.Entities)
+	}
+}
+
+func TestSendFilesFallsBackToIndividualMessagesOnMediaInvalid(t *testing.T) {
+	api := &fakeForwardAPI{albumErr: tgerr.New(400, "MEDIA_INVALID"), albumFailures: 1}
+	sender := newTestSender(api, nil, nil)
+	progress := make([]int, 0, 2)
+	ids, err := sender.sendMany(context.Background(), SendFilesRequest{
+		Destination: "me",
+		Files: []SendFileRequest{
+			{Name: "one.mp4", Size: 3, Body: strings.NewReader("one")},
+			{Name: "two.jpg", Size: 3, Body: strings.NewReader("two")},
+		},
+		Progress: func(index int, uploaded, total int64) {
+			if uploaded == total {
+				progress = append(progress, index)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("fallback err=%v", err)
+	}
+	if len(ids) != 2 || len(api.sent) != 2 || api.albumCalls != 2 {
+		t.Fatalf("ids=%v sent=%d albumCalls=%d", ids, len(api.sent), api.albumCalls)
+	}
+	if strings.Join([]string{api.sent[0].Message, api.sent[1].Message}, ",") != "," {
+		t.Fatalf("unexpected individual messages=%+v", api.sent)
+	}
+	if len(progress) < 2 || progress[len(progress)-2] != 0 || progress[len(progress)-1] != 1 {
+		t.Fatalf("progress=%v", progress)
+	}
+}
+
+func TestSendFilesGroupsValidMediaAndSendsInvalidOneIndividually(t *testing.T) {
+	api := &fakeForwardAPI{
+		albumErr:      tgerr.New(400, "MEDIA_INVALID"),
+		albumFailures: 1,
+		sendFailures:  map[int]error{2: tgerr.New(400, "MEDIA_INVALID")},
+	}
+	sender := newTestSender(api, nil, nil)
+	ids, err := sender.sendMany(context.Background(), SendFilesRequest{
+		Destination: "me",
+		Files: []SendFileRequest{
+			{Name: "one.mp4", Size: 3, Body: strings.NewReader("one")},
+			{Name: "bad.m4v", Size: 3, Body: strings.NewReader("bad")},
+			{Name: "three.jpg", Size: 5, Body: strings.NewReader("three")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("fallback err=%v", err)
+	}
+	if len(ids) != 3 || len(api.sent) != 3 || api.albumCalls != 2 {
+		t.Fatalf("ids=%v sent=%d albumCalls=%d", ids, len(api.sent), api.albumCalls)
 	}
 }
 

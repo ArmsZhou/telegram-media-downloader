@@ -785,6 +785,7 @@ func (a *App) handleManualForwardGroup(w http.ResponseWriter, r *http.Request) {
 		totalBytes += file.Size
 	}
 	a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: "uploading", Total: len(rows), TotalBytes: totalBytes})
+	fallbackMode := false
 	_, sentIDs, uploadErr := sender.SendFiles(r.Context(), accountID, telegram.SendFilesRequest{
 		Destination: body.Destination,
 		Files:       files,
@@ -793,7 +794,15 @@ func (a *App) handleManualForwardGroup(w http.ResponseWriter, r *http.Request) {
 			for i := 0; i < index && i < len(fileSizes); i++ {
 				completed += fileSizes[i]
 			}
-			a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: "uploading", Current: index + 1, Total: len(rows), Uploaded: uploaded, Bytes: total, CompletedBytes: completed, TotalBytes: totalBytes})
+			stage := "uploading"
+			if fallbackMode {
+				stage = "fallback"
+			}
+			a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: stage, Current: index + 1, Total: len(rows), Uploaded: uploaded, Bytes: total, CompletedBytes: completed, TotalBytes: totalBytes})
+		},
+		Fallback: func() {
+			fallbackMode = true
+			a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: "fallback", Current: 0, Total: len(rows), TotalBytes: totalBytes})
 		},
 	})
 	if uploadErr != nil || len(sentIDs) != len(rows) {
@@ -806,7 +815,11 @@ func (a *App) handleManualForwardGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: "complete", Current: len(rows), Total: len(rows), CompletedBytes: totalBytes, TotalBytes: totalBytes, Done: true})
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "method": "upload_album", "count": len(sentIDs), "messageIds": sentIDs})
+	method := "upload_album"
+	if fallbackMode {
+		method = "upload_album_fallback"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "method": method, "count": len(sentIDs), "messageIds": sentIDs})
 }
 
 func manualForwardSettings(cfg map[string]any, groupID, destination, caption string) (map[string]any, string) {

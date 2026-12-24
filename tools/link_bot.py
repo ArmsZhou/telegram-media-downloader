@@ -283,6 +283,8 @@ class TgdlApi(JsonHttp):
                             lines.append(f"⏳ {name} · 等待上传")
                     lines.append(f"总进度 {human_bytes(aggregate)}/{human_bytes(total_bytes)}（{percent}%）")
                     text = "\n".join(lines)
+                elif stage == "fallback":
+                    text = f"⚠️ Telegram 拒绝成组发送，正在逐个上传 {current}/{total} 个媒体。"
                 elif stage == "complete":
                     text = f"✅ 整组上传完成 {total}/{total}，正在确认频道回执。"
                 else:
@@ -383,7 +385,10 @@ class LinkTransfer:
             )
             if result.get("success") is not True or int(result.get("count") or 0) != len(rows):
                 raise LinkBotError("整组转存未完成。")
-            result_text = f"✅ 转存成功，已保持相册分组，共 {len(rows)} 个媒体。"
+            if result.get("method") == "upload_album_fallback":
+                result_text = f"⚠️ Telegram 拒绝成组媒体，已自动逐个上传成功，共 {len(rows)} 个媒体。"
+            else:
+                result_text = f"✅ 转存成功，已保持相册分组，共 {len(rows)} 个媒体。"
             self._report(progress, result_text)
             return result_text
         self.tgdl.enqueue_forward(ids, self.config.target_id)

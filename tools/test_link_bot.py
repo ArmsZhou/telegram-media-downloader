@@ -385,3 +385,38 @@ class LinkBotTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ReliabilityBoundaryTests(unittest.TestCase):
+    def response(self, status=200, body=b'{}', error=None):
+        class R:
+            def __init__(self): self.status=status
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def read(self):
+                if error: raise error
+                return body
+        return R()
+    def api_http(self, status, body):
+        api = TelegramBotApi('test-token'); api.opener = type('O', (), {'open': lambda _, req, timeout=30: self.response(status, body)})()
+        return api
+    def test_http_boundaries_are_network_unknown(self):
+        for status, body in [(500,b'{"error":"x"}'),(408,b'{"error":"x"}'),(200,b'<html>'),(200,b''),(200,b'   ')]:
+            with self.subTest(status=status, body=body):
+                with self.assertRaises(NetworkError): self.api_http(status, body).call('sendMessage', {})
+    def test_read_exceptions_are_network_unknown(self):
+        import http.client, socket
+        for error in (socket.timeout(), UnicodeDecodeError('utf8', b'\xff', 0, 1, 'bad'), http.client.IncompleteRead(b'x')):
+            with self.subTest(error=type(error).__name__):
+                api=TelegramBotApi('x'); api.opener=type('O',(),{'open':lambda _,r,timeout=30:self.response(error=error)})()
+                with self.assertRaises(NetworkError): api.call('sendMessage', {})
+    def test_invalid_send_result_does_not_retry(self):
+        for result in ('bad', {'x': 1}, {'message_id': 'bad'}):
+            api=TelegramBotApi('x'); api.request=lambda *a, result=result, **k: {'ok':True,'result':result}
+            with self.assertRaises(NetworkError): api.send(1,'x')
+    def test_replacement_unknown_locks_and_nonwhitelist_does_not_replace(self):
+        class B:
+            def __init__(self, err): self.c=[]; self.err=err
+            def send(self,*a): self.c.append('send'); raise NetworkError('timeout')
+            def edit(self,*a): self.c.append('edit'); raise self.err
+        b=B(TelegramApiError('message to edit not found')); r=ProgressReporter(b,1); r.progress_id=1; r.update('x',True); r.update('y',True); self.assertEqual(b.c,['edit','send'])
+        b=B(TelegramApiError('Too Many Requests')); r=ProgressReporter(b,1); r.progress_id=1; r.update('x',True); self.assertEqual(b.c,['edit'])

@@ -783,6 +783,13 @@ class ProgressReporter:
         self.last_progress_text = text
         return message_id is not None
 
+    def fail(self, status: str) -> bool:
+        """Send the single allowed fallback, with a terminal attempt marker."""
+        if self.fallback_attempted or self.initial_delivery_unknown or self.locked:
+            return False
+        self.fallback_attempted = True
+        return self.update(status, force=True)
+
     def update(self, status: str, force: bool = False) -> bool:
         if force:
             log_event("final " + status)
@@ -794,6 +801,7 @@ class ProgressReporter:
                 try:
                     replacement = self.bot.send(self.chat_id, status)
                 except LinkBotError as exc:
+                    self.locked = True
                     log_event("progress send failed " + str(exc))
                     return False
                 self.progress_id = replacement
@@ -895,9 +903,7 @@ def run() -> None:
             log_event("transfer error " + str(exc))
             with state_lock:
                 inflight_links.discard(link_key)
-            update_progress(f"转存失败：{exc}", force=True)
-            if reporter.progress_id is None and not reporter.initial_delivery_unknown:
-                safe_send(str(exc))
+            reporter.fail(f"转存失败：{exc}")
         finally:
             with state_lock:
                 active = False

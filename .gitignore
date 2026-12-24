@@ -102,3 +102,8 @@ core-service/dist/
 core-service/tgdl-server
 core-service/tgdl-server.exe
 faces-service/tgdl-faces-win-x64.spec
+
+# Local link-bot secrets
+tools/.linkbot.env
+# Local idempotency state
+tools/linkbot-state.json

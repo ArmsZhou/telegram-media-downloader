@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/botnick/telegram-media-downloader/core-service/internal/engine"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/telegram"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/ws"
+	"github.com/gotd/td/tg"
 )
 
 func registerURLRoutes(mux *http.ServeMux, a *App) {
@@ -265,9 +267,27 @@ func (a *App) acceptMessageURL(r *http.Request, link telegram.MessageLink, resul
 	if fresh.Dialog != nil && fresh.Dialog.ID == dialog.ID {
 		dialog.Name, dialog.Username = fresh.Dialog.Name, fresh.Dialog.Username
 	}
-	name, accepted, err := a.queueMessageURL(ctx, session, dialog, fresh, epoch)
+	messages := []*telegram.RefreshedMessage{fresh}
+	if fresh.Message.GroupedID != 0 {
+		messages, err = a.expandURLMediaGroup(ctx, session, dialog, fresh)
+		if err != nil {
+			return err
+		}
+	}
+	name, count, err := a.queueExplicitMessages(ctx, session, dialog, messages, epoch)
 	if err != nil {
 		return err
+	}
+	accepted := count > 0
+	result["groupedCount"] = len(messages)
+	if len(messages) > 1 {
+		groupedIDs := make([]int, 0, len(messages))
+		for _, member := range messages {
+			if member != nil && member.Message != nil {
+				groupedIDs = append(groupedIDs, member.Message.ID)
+			}
+		}
+		result["groupedMessageIds"] = groupedIDs
 	}
 	publicType := media.FilterKey()
 	if publicType == "files" {
@@ -275,6 +295,63 @@ func (a *App) acceptMessageURL(r *http.Request, link telegram.MessageLink, resul
 	}
 	result["ok"], result["group"], result["messageId"], result["mediaType"] = accepted, name, link.MessageID, publicType
 	return nil
+}
+
+// expandURLMediaGroup reads only a small window around the linked message and
+// keeps members with the same Telegram grouped_id. It deliberately avoids
+// channel scans and caps the number of messages fetched from each side.
+func (a *App) expandURLMediaGroup(ctx context.Context, session *engine.MessageSession, dialog telegram.Dialog, linked *telegram.RefreshedMessage) ([]*telegram.RefreshedMessage, error) {
+	groupedID := linked.Message.GroupedID
+	if groupedID == 0 {
+		return []*telegram.RefreshedMessage{linked}, nil
+	}
+	const radius = 10
+	messages := map[int]*telegram.RefreshedMessage{linked.Message.ID: linked}
+	readPage := func(request telegram.HistoryRequest) error {
+		page, err := session.Page(dialog, request)
+		if err != nil {
+			return err
+		}
+		for _, raw := range page.Messages {
+			m, ok := raw.(*tg.Message)
+			if !ok || m.ID <= 0 || m.GroupedID != groupedID {
+				continue
+			}
+			if _, exists := messages[m.ID]; exists {
+				continue
+			}
+			if _, err := telegram.MessageAttachment(m); errors.Is(err, telegram.ErrNoMedia) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			messages[m.ID] = &telegram.RefreshedMessage{Message: m, Entities: page.Entities, Dialog: &dialog}
+		}
+		return nil
+	}
+	// Oldest mode captures members after the linked message. The newest page
+	// captures members before it. Both requests are bounded to the same small
+	// window and never paginate.
+	if err := readPage(telegram.HistoryRequest{OffsetID: linked.Message.ID - 1, Limit: radius + 2, Oldest: true}); err != nil {
+		return nil, err
+	}
+	minID := linked.Message.ID - radius
+	if minID < 0 {
+		minID = 0
+	}
+	if err := readPage(telegram.HistoryRequest{OffsetID: linked.Message.ID + 1, MinID: minID, Limit: radius + 2}); err != nil {
+		return nil, err
+	}
+	ids := make([]int, 0, len(messages))
+	for id := range messages {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	out := make([]*telegram.RefreshedMessage, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, messages[id])
+	}
+	return out, nil
 }
 
 func manualGroup(dialog telegram.Dialog) map[string]any {

@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""Private Telegram link bot for a local tgdl-server instance.
+
+The bot only accepts private messages from OWNER_ID. It delegates Telegram account
+work to the local botnick HTTP API and never handles a Telegram user session.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.cookiejar import CookieJar
+from typing import Any, Callable
+from pathlib import Path
+
+
+LINK_RE = re.compile(r"^https?://(?:t\.me|telegram\.me)/([^?#]+?)/?(?:\?.*)?$")
+LOG_PATH = Path(__file__).with_name("linkbot.log")
+STATE_PATH = Path(__file__).with_name("linkbot-state.json")
+# A transfer may legitimately take longer than this while it continues to
+# make progress.  Tests override these constants with a short interval.
+DOWNLOAD_INACTIVITY_TIMEOUT = 120.0
+UPLOAD_INACTIVITY_TIMEOUT = 120.0
+
+
+def log_event(text: str) -> None:
+    """Append a short, non-secret diagnostic line for local troubleshooting."""
+    try:
+        with LOG_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text[:240]}\n")
+        os.chmod(LOG_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def load_completed_links() -> set[str]:
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        return {str(value) for value in data.get("completed", [])}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def save_completed_links(values: set[str]) -> None:
+    try:
+        temporary = STATE_PATH.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"completed": sorted(values)}, ensure_ascii=False), encoding="utf-8")
+        os.chmod(temporary, 0o600)
+        temporary.replace(STATE_PATH)
+        os.chmod(STATE_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def human_bytes(value: int) -> str:
+    amount = float(max(0, value))
+    for unit in ("B", "KB", "MB", "GB"):
+        if amount < 1024 or unit == "GB":
+            return f"{amount:.1f} {unit}" if unit != "B" else f"{int(amount)} B"
+        amount /= 1024
+    return f"{amount:.1f} GB"
+
+
+class LinkBotError(RuntimeError):
+    pass
+
+
+def _int_field(row: dict[str, Any], *names: str) -> int | None:
+    """Read an integer field from either the API or test spelling."""
+    for name in names:
+        value = row.get(name)
+        if value is None or value == "":
+            continue
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _text_field(row: dict[str, Any], *names: str) -> str:
+    for name in names:
+        value = row.get(name)
+        if value is not None:
+            return str(value)
+    return ""
+
+
+@dataclasses.dataclass(frozen=True)
+class MessageLink:
+    raw: str
+    chat_ref: str
+    message_id: int
+    numeric_chat_id: str | None
+
+
+def parse_message_link(raw: str) -> MessageLink:
+    value = raw.strip()
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() not in {"t.me", "telegram.me"}:
+        raise LinkBotError("请发送一条 t.me 或 telegram.me 消息链接。")
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) == 3 and parts[0].lower() == "c":
+        if not parts[1].isdigit() or not parts[2].isdigit():
+            raise LinkBotError("消息链接格式无效。")
+        if int(parts[2]) <= 0:
+            raise LinkBotError("消息号无效。")
+        return MessageLink(value, f"-100{parts[1]}", int(parts[2]), f"-100{parts[1]}")
+    if len(parts) == 2 and parts[0] and parts[1].isdigit():
+        if int(parts[1]) <= 0 or parts[0].lower() in {"joinchat", "addlist"}:
+            raise LinkBotError("消息链接格式无效。")
+        return MessageLink(value, "@" + parts[0].lstrip("@"), int(parts[1]), None)
+    raise LinkBotError("请发送一条公开或 /c/ 消息链接。")
+
+
+class JsonHttp:
+    def __init__(self, base_url: str):
+        self.base = base_url.rstrip("/")
+        self.cookies = CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookies))
+
+    def request(self, method: str, path: str, payload: Any = None, timeout: float = 30) -> Any:
+        body = None
+        headers = {"Accept": "application/json"}
+        if payload is not None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base + path, data=body, headers=headers, method=method)
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                data = json.loads(raw.decode("utf-8")) if raw else {}
+                if resp.status >= 400:
+                    raise LinkBotError(str(data.get("error", f"HTTP {resp.status}")))
+                return data
+        except urllib.error.HTTPError as exc:
+            try:
+                data = json.loads(exc.read().decode("utf-8"))
+                detail = data.get("error", f"HTTP {exc.code}")
+            except Exception:
+                detail = f"HTTP {exc.code}"
+            raise LinkBotError(str(detail)) from exc
+        except urllib.error.URLError as exc:
+            raise LinkBotError("本机 botnick 服务不可用。") from exc
+        except (TimeoutError, OSError) as exc:
+            raise LinkBotError("网络请求暂时失败，请稍后重试。") from exc
+
+
+class TelegramBotApi(JsonHttp):
+    def __init__(self, token: str):
+        super().__init__(f"https://api.telegram.org/bot{token}")
+
+    def call(self, method: str, payload: Any | None = None, timeout: float = 40) -> Any:
+        result = self.request("POST", f"/{method}", payload or {}, timeout=timeout)
+        if result.get("ok") is not True:
+            raise LinkBotError("Telegram Bot API 请求失败。")
+        return result.get("result")
+
+    def send(self, chat_id: int, text: str) -> int | None:
+        result = self.call("sendMessage", {"chat_id": chat_id, "text": text}, timeout=30) or {}
+        return int(result.get("message_id")) if result.get("message_id") is not None else None
+
+    def edit(self, chat_id: int, message_id: int, text: str) -> None:
+        self.call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text}, timeout=30)
+
+
+class TgdlApi(JsonHttp):
+    def __init__(self, base_url: str, password: str):
+        super().__init__(base_url)
+        self.password = password
+        self.logged_in = False
+        self.login_lock = threading.Lock()
+
+    def ensure_login(self) -> None:
+        if self.logged_in:
+            return
+        with self.login_lock:
+            if self.logged_in:
+                return
+            result = self.request("POST", "/api/login", {"password": self.password}, timeout=30)
+            if result.get("success") is not True or result.get("role") != "admin":
+                raise LinkBotError("botnick 面板登录失败。")
+            self.logged_in = True
+
+    def submit_url(self, url: str) -> dict[str, Any]:
+        self.ensure_login()
+        result = self.request("POST", "/api/download/url", {"url": url}, timeout=60)
+        rows = result.get("results") or []
+        if not rows or not rows[0].get("ok"):
+            raise LinkBotError(str(rows[0].get("error", "botnick 未受理这条链接")) if rows else "botnick 未返回受理结果")
+        return rows[0]
+
+    def downloads(self) -> list[dict[str, Any]]:
+        self.ensure_login()
+        return list((self.request("GET", "/api/downloads/all?limit=500", timeout=30).get("files") or []))
+
+    def enqueue_forward(self, download_ids: list[int], destination: str) -> dict[str, Any]:
+        self.ensure_login()
+        return self.request("POST", "/api/forward-queue", {"ids": download_ids, "destination": destination}, timeout=30)
+
+    def forward_group(self, download_ids: list[int], destination: str, timeout: float, progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+        """Send a downloaded media group as one Telegram album."""
+        self.ensure_login()
+        progress_id = str(time.time_ns())
+        result: dict[str, Any] = {}
+        failure: list[BaseException] = []
+
+        def submit() -> None:
+            try:
+                result.update(self.request(
+                    "POST",
+                    "/api/forward-queue/group",
+                    {"ids": download_ids, "destination": destination, "progressId": progress_id},
+                    timeout=max(60.0, timeout),
+                ))
+            except BaseException as exc:  # surfaced below in the caller thread
+                failure.append(exc)
+
+        worker = threading.Thread(target=submit, name="tgdl-album-submit", daemon=True)
+        worker.start()
+        started = time.monotonic()
+        deadline = started + max(60.0, timeout)
+        last_status = ""
+        last_bytes = 0
+        last_media = 0
+        last_progress = started
+        last_time = started
+        while worker.is_alive():
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if now - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
+                break
+            try:
+                state = self.request("GET", "/api/forward-queue/group/status?progressId=" + urllib.parse.quote(progress_id), timeout=10)
+                current = int(state.get("current") or 0)
+                total = int(state.get("total") or len(download_ids))
+                uploaded = int(state.get("uploaded") or 0)
+                size = int(state.get("bytes") or 0)
+                completed_bytes = int(state.get("completedBytes") or 0)
+                total_bytes = int(state.get("totalBytes") or 0)
+                stage = str(state.get("stage") or "uploading")
+                aggregate = completed_bytes + uploaded
+                previous_bytes = last_bytes
+                if aggregate > last_bytes or current > last_media:
+                    last_bytes = max(last_bytes, aggregate)
+                    last_media = max(last_media, current)
+                    last_progress = time.monotonic()
+                if stage == "uploading" and current > 0 and size > 0:
+                    now = time.monotonic()
+                    elapsed = max(0.001, now - last_time)
+                    speed = max(0, aggregate - previous_bytes) / elapsed
+                    last_time = now
+                    if total_bytes > 0:
+                        text = f"正在上传第 {current}/{total} 个媒体：{human_bytes(speed)}/s，已上传 {human_bytes(aggregate)}/{human_bytes(total_bytes)}（{aggregate * 100 // total_bytes}%）"
+                    else:
+                        text = f"正在上传第 {current}/{total} 个媒体：{human_bytes(speed)}/s，当前文件 {uploaded * 100 // size}%"
+                elif stage == "complete":
+                    text = f"整组上传完成 {total}/{total}，正在确认频道回执。"
+                else:
+                    text = f"正在转存整组 {current}/{total} 个媒体。"
+                if text != last_status and progress is not None:
+                    progress(text)
+                    last_status = text
+            except LinkBotError:
+                pass
+            time.sleep(2.0)
+        worker.join(timeout=1.0)
+        if failure:
+            raise failure[0]
+        if worker.is_alive():
+            if time.monotonic() - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
+                raise LinkBotError("整组转存连续 2 分钟没有进展。")
+            raise LinkBotError("整组转存等待超时。")
+        return result
+
+    def forward_queue(self) -> dict[str, Any]:
+        self.ensure_login()
+        return self.request("GET", "/api/forward-queue?page=1", timeout=30)
+
+
+@dataclasses.dataclass(frozen=True)
+class Config:
+    bot_token: str
+    owner_id: int
+    dashboard_password: str
+    target_id: str = "-1002131289388"
+    dashboard_url: str = "http://127.0.0.1:37591"
+    poll_seconds: float = 2.0
+    download_timeout: float = 300.0
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        def need(name: str) -> str:
+            value = os.environ.get(name, "").strip()
+            if not value:
+                raise LinkBotError(f"缺少配置 {name}。")
+            return value
+        return cls(
+            bot_token=need("TGDL_BOT_TOKEN"),
+            owner_id=int(need("TGDL_OWNER_ID")),
+            dashboard_password=need("TGDL_DASHBOARD_PASSWORD"),
+            target_id=os.environ.get("TGDL_TARGET_ID", cls.target_id).strip(),
+            dashboard_url=os.environ.get("TGDL_DASHBOARD_URL", cls.dashboard_url).strip(),
+            poll_seconds=float(os.environ.get("TGDL_POLL_SECONDS", cls.poll_seconds)),
+            download_timeout=float(os.environ.get("TGDL_DOWNLOAD_TIMEOUT", cls.download_timeout)),
+        )
+
+
+class LinkTransfer:
+    def __init__(self, config: Config, tgdl: TgdlApi):
+        self.config = config
+        self.tgdl = tgdl
+
+    def process(self, raw_url: str, progress: Callable[[str], None] | None = None) -> str:
+        link = parse_message_link(raw_url)
+        started = time.monotonic()
+        # Snapshot catalog IDs before submitting. This keeps an unrelated
+        # completion from being selected when the server is already busy.
+        before = {record_id for row in self.tgdl.downloads() if (record_id := _int_field(row, "id")) is not None}
+        accepted = self.tgdl.submit_url(link.raw)
+        grouped_count = int(accepted.get("groupedCount") or 1)
+        if grouped_count > 10:
+            raise LinkBotError("这组媒体超过 Telegram 相册的 10 项限制，已停止转存。")
+        grouped_message_ids = {
+            int(value)
+            for value in (accepted.get("groupedMessageIds") or [])
+            if str(value).isdigit() and int(value) > 0
+        }
+        self._report(progress, f"正在下载 0/{grouped_count} 个媒体。")
+        rows = self._find_downloads(link, before, grouped_count, started, progress, grouped_message_ids)
+        if not rows:
+            raise LinkBotError("下载完成但没有找到新的媒体记录。")
+        self._report(progress, f"下载完成 {len(rows)}/{grouped_count}，准备转存。")
+        ids = [int(row.get("id", 0)) for row in rows]
+        if any(item <= 0 for item in ids):
+            raise LinkBotError("botnick 返回的下载记录无效。")
+        message_ids = [_int_field(row, "messageId", "message_id") for row in rows]
+        if any(message_id is None or message_id <= 0 for message_id in message_ids):
+            raise LinkBotError("botnick 返回的下载记录缺少消息号。")
+        group_forward = getattr(self.tgdl, "forward_group", None)
+        if grouped_count > 1 and callable(group_forward):
+            self._report(progress, f"正在转存整组 0/{len(rows)} 个媒体。")
+            total_bytes = sum(_int_field(row, "size", "fileSize", "file_size") or 0 for row in rows)
+            # Large videos need a longer HTTP context. Keep a bounded but
+            # size-aware budget so the server is not canceled mid-upload.
+            upload_timeout = max(self.config.download_timeout + 120, min(1800.0, total_bytes / 500_000.0 + 180.0))
+            result = self.tgdl.forward_group(ids, self.config.target_id, upload_timeout, lambda status: self._report(progress, status))
+            if result.get("success") is not True or int(result.get("count") or 0) != len(rows):
+                raise LinkBotError("整组转存未完成。")
+            result_text = f"转存成功，已保持相册分组，共 {len(rows)} 个媒体。"
+            self._report(progress, result_text)
+            return result_text
+        self.tgdl.enqueue_forward(ids, self.config.target_id)
+        result = self._wait_forward(link, [message_id for message_id in message_ids if message_id is not None], started, progress)
+        self._report(progress, result)
+        return result
+
+    @staticmethod
+    def _report(progress: Callable[[str], None] | None, text: str) -> None:
+        if progress is not None:
+            progress(text)
+
+    def _find_downloads(self, link: MessageLink, before: set[int], grouped_count: int, started: float, progress: Callable[[str], None] | None = None, grouped_message_ids: set[int] | None = None) -> list[dict[str, Any]]:
+        last_count = -1
+        last_progress = time.monotonic()
+        best_count = 0
+        best_bytes = 0
+        while True:
+            rows = self.tgdl.downloads()
+            candidates: list[dict[str, Any]] = []
+            existing_group: list[dict[str, Any]] = []
+            for row in rows:
+                record_id = _int_field(row, "id")
+                message_id = _int_field(row, "messageId", "message_id")
+                if record_id is None or message_id is None:
+                    continue
+                if grouped_message_ids and message_id in grouped_message_ids:
+                    if not link.numeric_chat_id or _text_field(row, "groupId", "group_id") == link.numeric_chat_id:
+                        existing_group.append(row)
+                if record_id in before or message_id <= 0:
+                    continue
+                if grouped_message_ids and message_id not in grouped_message_ids:
+                    continue
+                if link.numeric_chat_id and _text_field(row, "groupId", "group_id") != link.numeric_chat_id:
+                    continue
+                # Public usernames are resolved to numeric group IDs by tgdl.
+                # A small message-ID window prevents unrelated fresh downloads
+                # from being folded into this request.
+                if not link.numeric_chat_id and abs(message_id - link.message_id) > 10:
+                    continue
+                candidates.append(row)
+            candidates.sort(key=lambda item: _int_field(item, "messageId", "message_id") or 0)
+            downloaded_bytes = 0
+            for row in candidates:
+                value = _int_field(row, "completedBytes", "downloadedBytes", "bytesDownloaded", "downloaded_bytes")
+                if value is None and _text_field(row, "status").lower() in {"completed", "complete", "downloaded", "success"}:
+                    value = _int_field(row, "size", "fileSize", "file_size")
+                downloaded_bytes += max(0, value or 0)
+            if len(candidates) > best_count or downloaded_bytes > best_bytes:
+                best_count = max(best_count, len(candidates))
+                best_bytes = max(best_bytes, downloaded_bytes)
+                last_progress = time.monotonic()
+            # A retry can point at a group that was downloaded successfully by
+            # an earlier run but never uploaded. Reuse those exact records
+            # instead of waiting forever for new rows after botnick dedupes the
+            # URL request.
+            if grouped_message_ids and len(existing_group) >= grouped_count:
+                existing_group.sort(key=lambda item: _int_field(item, "messageId", "message_id") or 0)
+                complete = existing_group[:grouped_count]
+                if all(
+                    not _text_field(row, "status")
+                    or _text_field(row, "status").lower() in {"completed", "complete", "downloaded", "success"}
+                    for row in complete
+                ):
+                    return complete
+            if len(candidates) != last_count:
+                last_count = len(candidates)
+                self._report(progress, f"正在下载 {min(last_count, grouped_count)}/{grouped_count} 个媒体。")
+            linked_present = any(
+                (_int_field(row, "messageId", "message_id") or 0) == link.message_id
+                for row in candidates
+            )
+            if grouped_count <= 1:
+                if linked_present:
+                    return candidates[:1]
+            else:
+                # A grouped URL may point at a text or service entry without
+                # media. In that case the linked message has no downloads row,
+                # while its media siblings do. Group candidates by source chat
+                # so the group can be accepted without requiring the entry row.
+                by_group: dict[str, list[dict[str, Any]]] = {}
+                for row in candidates:
+                    group_id = _text_field(row, "groupId", "group_id")
+                    if group_id:
+                        by_group.setdefault(group_id, []).append(row)
+                qualifying = [
+                    sorted(group_rows, key=lambda item: _int_field(item, "messageId", "message_id") or 0)
+                    for group_rows in by_group.values()
+                    if len(group_rows) >= grouped_count and all(
+                        not _text_field(row, "status")
+                        or _text_field(row, "status").lower() in {"completed", "complete", "downloaded", "success"}
+                        for row in group_rows
+                    )
+                ]
+                if len(qualifying) == 1:
+                    return qualifying[0][:grouped_count]
+            if time.monotonic() - last_progress >= DOWNLOAD_INACTIVITY_TIMEOUT:
+                return []
+            time.sleep(self.config.poll_seconds)
+
+    def _wait_forward(self, link: MessageLink, message_ids: list[int], started: float, progress: Callable[[str], None] | None = None) -> str:
+        wanted = set(message_ids)
+        settled: dict[int, str] = {}
+        last_progress = time.monotonic()
+        last_settled_count = 0
+        while True:
+            queue = self.tgdl.forward_queue()
+            items = list(queue.get("items") or []) + list(queue.get("recent") or [])
+            for item in items:
+                message_id = int(item.get("messageId") or 0)
+                if message_id not in wanted or message_id in settled:
+                    continue
+                destination_states = item.get("destinationStates") or []
+                for state in destination_states:
+                    settings = state.get("settings") or {}
+                    destination = str(settings.get("destinationGroupId") or settings.get("destination") or "")
+                    if destination.lstrip("+") != self.config.target_id.lstrip("+"):
+                        continue
+                    status = state.get("status") or item.get("status")
+                    if status == "forwarded":
+                        settled[message_id] = "sent"
+                    elif status in {"failed", "uncertain"}:
+                        reason = state.get("reason") or item.get("reason") or "未知原因"
+                        settled[message_id] = f"failed:{reason}"
+            if len(settled) == len(wanted):
+                failures = [value for value in settled.values() if value.startswith("failed:")]
+                if failures:
+                    raise LinkBotError(f"整组转存部分失败：{len(failures)}/{len(wanted)}。{failures[0][8:]}")
+                return f"转存成功，共 {len(wanted)} 个媒体。"
+            if len(settled) > last_settled_count:
+                last_settled_count = len(settled)
+                last_progress = time.monotonic()
+            self._report(progress, f"正在转存 {len(settled)}/{len(wanted)} 个媒体。")
+            if time.monotonic() - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
+                raise LinkBotError(f"转存连续 2 分钟没有进展，已确认 {len(settled)}/{len(wanted)} 个媒体。")
+            time.sleep(self.config.poll_seconds)
+
+
+def run() -> None:
+    config = Config.from_env()
+    bot = TelegramBotApi(config.bot_token)
+    transfer = LinkTransfer(config, TgdlApi(config.dashboard_url, config.dashboard_password))
+    offset = 0
+    busy = threading.Lock()
+    completed_links = load_completed_links()
+    def safe_send(text: str) -> None:
+        try:
+            bot.send(config.owner_id, text)
+            log_event("send ok")
+        except LinkBotError:
+            # Telegram API 网络抖动 must not stop the long-polling process.
+            log_event("send failed")
+            return
+
+    safe_send("转存 Bot 已启动，只接受本人的私聊链接。")
+    while True:
+        try:
+            updates = bot.call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message"]}, timeout=35)
+        except LinkBotError as exc:
+            log_event("poll error " + str(exc))
+            time.sleep(min(30.0, max(2.0, config.poll_seconds * 2)))
+            continue
+        for update in updates or []:
+            offset = max(offset, int(update.get("update_id", 0)) + 1)
+            message = update.get("message") or {}
+            chat = message.get("chat") or {}
+            if chat.get("type") != "private" or int(chat.get("id", 0)) != config.owner_id:
+                continue
+            text = str(message.get("text", "")).strip()
+            log_event("received update=" + str(update.get("update_id", "?")) + " kind=" + ("command" if text.startswith("/") else "link" if text else "other"))
+            if text == "/ping":
+                safe_send("在线，已确认本人私聊。")
+                continue
+            if not text:
+                continue
+            try:
+                parsed_link = parse_message_link(text)
+                link_key = f"{parsed_link.chat_ref}:{parsed_link.message_id}:{config.target_id}"
+            except LinkBotError:
+                link_key = ""
+            if link_key and link_key in completed_links:
+                safe_send("这条链接已完成转存，已跳过重复请求。")
+                log_event("duplicate skipped")
+                continue
+            if not busy.acquire(blocking=False):
+                safe_send("上一条链接仍在处理中，请稍候。")
+                continue
+            progress_id: int | None = None
+            last_progress = 0.0
+            try:
+                try:
+                    progress_id = bot.send(config.owner_id, "已收到链接，正在下载并转存。")
+                except LinkBotError:
+                    pass
+
+                def update_progress(status: str, force: bool = False) -> bool:
+                    nonlocal last_progress
+                    if force:
+                        log_event("final " + status)
+                    if progress_id is None:
+                        if force:
+                            safe_send(status)
+                        return False
+                    now = time.monotonic()
+                    if not force and now - last_progress < 2.0:
+                        return True
+                    try:
+                        bot.edit(config.owner_id, progress_id, status)
+                        last_progress = now
+                        return True
+                    except LinkBotError:
+                        # A failed edit must not leave the owner staring at a
+                        # stale download message. Final states are sent as a
+                        # new message when Telegram rejects the edit.
+                        if force:
+                            safe_send(status)
+                            log_event("edit failed, fallback sent")
+                        return False
+
+                result = transfer.process(text, update_progress)
+                if link_key:
+                    completed_links.add(link_key)
+                    save_completed_links(completed_links)
+                update_progress(result, force=True)
+            except (LinkBotError, ValueError) as exc:
+                log_event("transfer error " + str(exc))
+                update_progress(f"转存失败：{exc}", force=True)
+                if progress_id is None:
+                    safe_send(str(exc))
+            finally:
+                busy.release()
+
+
+if __name__ == "__main__":
+    run()

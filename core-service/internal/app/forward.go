@@ -617,6 +617,198 @@ func (a *App) handleManualForwardEnqueue(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusAccepted, map[string]any{"success": true, "queued": queued, "skipped": len(rows) - queued})
 }
 
+type albumProgressState struct {
+	Stage          string `json:"stage"`
+	Current        int    `json:"current"`
+	Total          int    `json:"total"`
+	Uploaded       int64  `json:"uploaded"`
+	Bytes          int64  `json:"bytes"`
+	CompletedBytes int64  `json:"completedBytes"`
+	TotalBytes     int64  `json:"totalBytes"`
+	Done           bool   `json:"done"`
+	Error          string `json:"error,omitempty"`
+	updated        time.Time
+}
+
+func (a *App) setAlbumProgress(id string, state albumProgressState) {
+	if id == "" {
+		return
+	}
+	a.albumProgressMu.Lock()
+	defer a.albumProgressMu.Unlock()
+	if a.albumProgress == nil {
+		a.albumProgress = make(map[string]*albumProgressState)
+	}
+	now := time.Now()
+	for key, old := range a.albumProgress {
+		if !old.updated.IsZero() && now.Sub(old.updated) > 15*time.Minute {
+			delete(a.albumProgress, key)
+		}
+	}
+	copy := state
+	copy.updated = now
+	a.albumProgress[id] = &copy
+}
+
+func (a *App) getAlbumProgress(id string) (albumProgressState, bool) {
+	a.albumProgressMu.Lock()
+	defer a.albumProgressMu.Unlock()
+	if state := a.albumProgress[id]; state != nil && !state.updated.IsZero() && time.Since(state.updated) > 15*time.Minute {
+		delete(a.albumProgress, id)
+	}
+	if state := a.albumProgress[id]; state != nil {
+		return *state, true
+	}
+	return albumProgressState{}, false
+}
+
+// handleManualForwardGroupStatus reports byte-level progress for a synchronous
+// album request. The request itself remains synchronous for delivery safety,
+// while the link bot polls this endpoint from a separate goroutine.
+func (a *App) handleManualForwardGroupStatus(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("progressId"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "progressId is required")
+		return
+	}
+	state, ok := a.getAlbumProgress(id)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "progress not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+// handleManualForwardGroup uploads 2-10 completed records as one Telegram
+// album. It always uses the downloaded local files and one
+// messages.sendMultiMedia call. This endpoint is intentionally explicit and
+// synchronous, so callers can report a complete group result and never
+// accidentally merge unrelated queue entries.
+func (a *App) handleManualForwardGroup(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IDs         []int64 `json:"ids"`
+		Destination string  `json:"destination"`
+		Caption     string  `json:"caption"`
+		ProgressID  string  `json:"progressId"`
+	}
+	if err := decodeBody(w, r, &body); err != nil {
+		return
+	}
+	body.Destination = strings.TrimSpace(body.Destination)
+	if len(body.IDs) < 2 || len(body.IDs) > 10 {
+		writeJSONError(w, http.StatusBadRequest, "album must contain 2 to 10 media items")
+		return
+	}
+	body.ProgressID = strings.TrimSpace(body.ProgressID)
+	a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: "validating", Total: len(body.IDs)})
+	if body.Destination == "" {
+		writeJSONError(w, http.StatusBadRequest, "destination is required")
+		return
+	}
+	seen := map[int64]bool{}
+	type albumRow struct {
+		id, messageID       int64
+		groupID, name, path string
+	}
+	rows := make([]albumRow, 0, len(body.IDs))
+	for _, id := range body.IDs {
+		if id <= 0 || seen[id] {
+			writeJSONError(w, http.StatusBadRequest, "media IDs must be positive and unique")
+			return
+		}
+		seen[id] = true
+		var row albumRow
+		if err := a.db.Reader.QueryRowContext(r.Context(), `SELECT id,CAST(message_id AS INTEGER),group_id,file_name,COALESCE(file_path,'') FROM downloads WHERE id=? AND status='completed'`, id).Scan(&row.id, &row.messageID, &row.groupID, &row.name, &row.path); err != nil {
+			writeJSONError(w, http.StatusNotFound, "download not found")
+			return
+		}
+		if row.messageID <= 0 || row.groupID == "" {
+			writeJSONError(w, http.StatusConflict, "download has no Telegram source message")
+			return
+		}
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].messageID < rows[j].messageID })
+	for _, row := range rows[1:] {
+		if row.groupID != rows[0].groupID {
+			writeJSONError(w, http.StatusConflict, "album media must come from one Telegram group")
+			return
+		}
+	}
+	cfg, err := a.config.Load(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_, accountID := manualForwardSettings(cfg, rows[0].groupID, body.Destination, body.Caption)
+	if accountID == "" {
+		writeJSONError(w, http.StatusConflict, "select a forward account for this source group before forwarding")
+		return
+	}
+	if err := a.waitForwardAccount(r.Context(), accountID); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	sender, ok := a.forwarder.(interface {
+		SendFiles(context.Context, string, telegram.SendFilesRequest) (string, []int, error)
+	})
+	if !ok {
+		writeJSONError(w, http.StatusServiceUnavailable, "forward engine does not support album delivery")
+		return
+	}
+	files := make([]telegram.SendFileRequest, 0, len(rows))
+	opened := make([]io.Closer, 0, len(rows))
+	defer func() {
+		for _, file := range opened {
+			_ = file.Close()
+		}
+	}()
+	for _, row := range rows {
+		file, openErr := openMedia(a.downloadsDir, row.path)
+		if openErr != nil {
+			writeJSONError(w, http.StatusConflict, "album media file is unavailable")
+			return
+		}
+		info, statErr := file.Stat()
+		if statErr != nil || info.Size() <= 0 {
+			_ = file.Close()
+			writeJSONError(w, http.StatusConflict, "album media file is empty")
+			return
+		}
+		opened = append(opened, file)
+		files = append(files, telegram.SendFileRequest{Destination: body.Destination, Name: row.name, Size: info.Size(), Body: file, Caption: body.Caption})
+	}
+	fileSizes := make([]int64, len(files))
+	var totalBytes int64
+	for i, file := range files {
+		fileSizes[i] = file.Size
+		totalBytes += file.Size
+	}
+	a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: "uploading", Total: len(rows), TotalBytes: totalBytes})
+	_, sentIDs, uploadErr := sender.SendFiles(r.Context(), accountID, telegram.SendFilesRequest{
+		Destination: body.Destination,
+		Files:       files,
+		Progress: func(index int, uploaded, total int64) {
+			var completed int64
+			for i := 0; i < index && i < len(fileSizes); i++ {
+				completed += fileSizes[i]
+			}
+			a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: "uploading", Current: index + 1, Total: len(rows), Uploaded: uploaded, Bytes: total, CompletedBytes: completed, TotalBytes: totalBytes})
+		},
+	})
+	if uploadErr != nil || len(sentIDs) != len(rows) {
+		reason := "album upload failed"
+		if uploadErr != nil {
+			reason += "; upload: " + a.safeForwardReason(uploadErr.Error())
+		}
+		a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: "failed", Total: len(rows), Done: true, Error: reason})
+		writeJSONError(w, http.StatusBadGateway, reason)
+		return
+	}
+	a.setAlbumProgress(body.ProgressID, albumProgressState{Stage: "complete", Current: len(rows), Total: len(rows), CompletedBytes: totalBytes, TotalBytes: totalBytes, Done: true})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "method": "upload_album", "count": len(sentIDs), "messageIds": sentIDs})
+}
+
 func manualForwardSettings(cfg map[string]any, groupID, destination, caption string) (map[string]any, string) {
 	_, accountID, _ := forwardSettings(cfg, groupID)
 	for _, group := range configuredGroupList(cfg) {

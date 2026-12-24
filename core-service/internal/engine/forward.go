@@ -16,6 +16,12 @@ type fileSender interface {
 type messageForwarder interface {
 	ForwardMessage(context.Context, telegram.ForwardMessageRequest) (int, error)
 }
+type albumMessageForwarder interface {
+	ForwardMessages(context.Context, telegram.ForwardMessagesRequest) ([]int, error)
+}
+type albumFileSender interface {
+	SendFiles(context.Context, telegram.SendFilesRequest) ([]int, error)
+}
 type mediaMessageAccount interface {
 	telegram.MediaDownloader
 	RefreshMessage(context.Context, *tg.Message) (*telegram.RefreshedMessage, error)
@@ -90,6 +96,33 @@ func (c *Controller) ForwardMessage(ctx context.Context, accountID string, req t
 	return accountID, id, err
 }
 
+// ForwardMessages forwards a complete Telegram album in one MTProto request.
+func (c *Controller) ForwardMessages(ctx context.Context, accountID string, req telegram.ForwardMessagesRequest) (string, []int, error) {
+	run, err := c.queueRun()
+	if err != nil {
+		return "", nil, err
+	}
+	if run.accounts[accountID] == nil {
+		if len(run.ids) == 0 {
+			return "", nil, ErrEngineNotRunning
+		}
+		accountID = run.ids[0]
+	}
+	forwarder, ok := run.accounts[accountID].(albumMessageForwarder)
+	if !ok {
+		return accountID, nil, errors.New("account cannot forward Telegram albums")
+	}
+	run.jobUsers.Add(1)
+	defer run.jobUsers.Add(-1)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if run.ctx != nil {
+		defer context.AfterFunc(run.ctx, cancel)()
+	}
+	ids, err := forwarder.ForwardMessages(ctx, req)
+	return accountID, ids, err
+}
+
 // SendFile uploads through the requested account, or the first loaded
 // account when it is empty or not loaded (2.x's getClient fallback). It
 // returns the account used and the new message ID. The upload ends with the
@@ -118,6 +151,34 @@ func (c *Controller) SendFile(ctx context.Context, accountID string, req telegra
 	}
 	id, err := sender.SendFile(ctx, req)
 	return accountID, id, err
+}
+
+// SendFiles uploads and sends a complete Telegram album using one
+// messages.sendMultiMedia request.
+func (c *Controller) SendFiles(ctx context.Context, accountID string, req telegram.SendFilesRequest) (string, []int, error) {
+	run, err := c.queueRun()
+	if err != nil {
+		return "", nil, err
+	}
+	if run.accounts[accountID] == nil {
+		if len(run.ids) == 0 {
+			return "", nil, ErrEngineNotRunning
+		}
+		accountID = run.ids[0]
+	}
+	sender, ok := run.accounts[accountID].(albumFileSender)
+	if !ok {
+		return accountID, nil, errors.New("account cannot upload Telegram albums")
+	}
+	run.jobUsers.Add(1)
+	defer run.jobUsers.Add(-1)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if run.ctx != nil {
+		defer context.AfterFunc(run.ctx, cancel)()
+	}
+	ids, err := sender.SendFiles(ctx, req)
+	return accountID, ids, err
 }
 
 // ForumTopics lists a forum's topics through the requested account, or the

@@ -78,6 +78,8 @@ type App struct {
 	forwardActivityMu    sync.Mutex
 	manualForwardMu      sync.Mutex
 	activeForwards       map[string]int
+	albumProgressMu      sync.Mutex
+	albumProgress        map[string]*albumProgressState
 	forwards             chan struct{}
 	accounts             *accounts.Repository
 	accountWizard        *accounts.Wizard
@@ -321,6 +323,8 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	mux.Handle("POST /api/downloads/pin", a.requireAdmin(http.HandlerFunc(a.handleBatchPin)))
 	mux.Handle("POST /api/downloads/{id}/pin", a.requireAdmin(http.HandlerFunc(a.handlePin)))
 	mux.Handle("POST /api/forward-queue", a.requireAdmin(http.HandlerFunc(a.handleManualForwardEnqueue)))
+	mux.Handle("POST /api/forward-queue/group", a.requireAdmin(http.HandlerFunc(a.handleManualForwardGroup)))
+	mux.Handle("GET /api/forward-queue/group/status", a.requireAdmin(http.HandlerFunc(a.handleManualForwardGroupStatus)))
 	mux.Handle("POST /api/forward-queue/backfill", a.requireAdmin(http.HandlerFunc(a.handleForwardBackfill)))
 	mux.Handle("POST /api/forward-queue/pause", a.requireAdmin(http.HandlerFunc(a.handleForwardQueuePause)))
 	mux.Handle("POST /api/forward-queue/resume", a.requireAdmin(http.HandlerFunc(a.handleForwardQueueResume)))

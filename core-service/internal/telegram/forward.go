@@ -57,6 +57,28 @@ type ForwardMessageRequest struct {
 	Entities            []tg.MessageEntityClass
 }
 
+// ForwardMessagesRequest forwards a Telegram media group in one MTProto
+// request. Telegram preserves the source grouped-media album when all source
+// message IDs are sent together.
+type ForwardMessagesRequest struct {
+	Source, Destination string
+	MessageIDs          []int
+	TopicID             int
+	Protect             bool
+}
+
+// SendFilesRequest uploads a downloaded group as one Telegram album. Files
+// are uploaded separately first, then submitted with messages.sendMultiMedia.
+type SendFilesRequest struct {
+	Destination string
+	TopicID     int
+	Files       []SendFileRequest
+	Protect     bool
+	// Progress receives confirmed Telegram upload bytes for each file. Index is
+	// zero-based and callbacks are best-effort diagnostics only.
+	Progress func(index int, uploaded, total int64)
+}
+
 // ErrForwardCaptionUnresolved reports that Telegram accepted the forward but
 // the app cannot confirm the requested caption or safely remove the copy.
 var ErrForwardCaptionUnresolved = errors.New("forwarded message may remain without the requested caption")
@@ -69,6 +91,50 @@ type forwardAPI interface {
 	MessagesSendMedia(context.Context, *tg.MessagesSendMediaRequest) (tg.UpdatesClass, error)
 	MessagesForwardMessages(context.Context, *tg.MessagesForwardMessagesRequest) (tg.UpdatesClass, error)
 	ChannelsCreateChannel(context.Context, *tg.ChannelsCreateChannelRequest) (tg.UpdatesClass, error)
+}
+
+// uploadMediaAPI is implemented by the production Telegram client. Keeping it
+// separate from forwardAPI lets lightweight forwarding fakes test the rest of
+// this package without emulating messages.uploadMedia.
+type uploadMediaAPI interface {
+	MessagesUploadMedia(context.Context, *tg.MessagesUploadMediaRequest) (tg.MessageMediaClass, error)
+}
+
+// ForwardMessages forwards all IDs in one request, retaining Telegram's
+// grouped-media relationship at the destination.
+func (a *Account) ForwardMessages(ctx context.Context, req ForwardMessagesRequest) ([]int, error) {
+	if a == nil || a.API() == nil {
+		return nil, errors.New("Telegram account is not connected")
+	}
+	if len(req.MessageIDs) < 2 || len(req.MessageIDs) > 10 {
+		return nil, errors.New("Telegram albums must contain 2 to 10 messages")
+	}
+	a.senderOnce.Do(func() { a.sender = &fileSender{api: a.API(), resolve: a.ResolveDialog, scan: a.RecoveryDialogs} })
+	return a.sender.forwardMany(ctx, req)
+}
+
+func (s *fileSender) forwardMany(ctx context.Context, req ForwardMessagesRequest) ([]int, error) {
+	source, err := s.destination(ctx, req.Source)
+	if err != nil {
+		return nil, fmt.Errorf("resolve source: %w", err)
+	}
+	destination, err := s.destination(ctx, req.Destination)
+	if err != nil {
+		return nil, fmt.Errorf("resolve destination: %w", err)
+	}
+	randomIDs := make([]int64, len(req.MessageIDs))
+	for i := range randomIDs {
+		var random [8]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, err
+		}
+		randomIDs[i] = int64(binary.LittleEndian.Uint64(random[:]))
+	}
+	updates, err := s.api.MessagesForwardMessages(ctx, &tg.MessagesForwardMessagesRequest{FromPeer: source, ID: append([]int(nil), req.MessageIDs...), RandomID: randomIDs, ToPeer: destination, TopMsgID: req.TopicID, DropAuthor: isStorageDestination(req.Destination), Noforwards: req.Protect})
+	if err != nil {
+		return nil, err
+	}
+	return sentMessageIDs(updates, randomIDs), nil
 }
 
 func (a *Account) ForwardMessage(ctx context.Context, req ForwardMessageRequest) (int, error) {
@@ -209,6 +275,102 @@ func (a *Account) SendFile(ctx context.Context, req SendFileRequest) (int, error
 		}
 	})
 	return a.sender.send(ctx, req)
+}
+
+// SendFiles uploads and sends an album in one messages.sendMultiMedia call.
+// The caller owns the readers and should close them after this method returns.
+func (a *Account) SendFiles(ctx context.Context, req SendFilesRequest) ([]int, error) {
+	if a == nil || a.API() == nil {
+		return nil, errors.New("Telegram account is not connected")
+	}
+	if len(req.Files) < 2 || len(req.Files) > 10 {
+		return nil, errors.New("Telegram albums must contain 2 to 10 files")
+	}
+	a.senderOnce.Do(func() { a.sender = &fileSender{api: a.API(), resolve: a.ResolveDialog, scan: a.RecoveryDialogs} })
+	return a.sender.sendMany(ctx, req)
+}
+
+func (s *fileSender) sendMany(ctx context.Context, req SendFilesRequest) ([]int, error) {
+	api, ok := s.api.(interface {
+		MessagesSendMultiMedia(context.Context, *tg.MessagesSendMultiMediaRequest) (tg.UpdatesClass, error)
+	})
+	if !ok {
+		return nil, errors.New("Telegram API does not support album uploads")
+	}
+	peer, err := s.destination(ctx, req.Destination)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]tg.InputSingleMedia, 0, len(req.Files))
+	randomIDs := make([]int64, 0, len(req.Files))
+	for index, fileReq := range req.Files {
+		if fileReq.Body == nil || fileReq.Size <= 0 {
+			return nil, errors.New("forward file is empty")
+		}
+		uploadClient := uploader.NewUploader(s.api).WithThreads(1)
+		if req.Progress != nil {
+			uploadClient = uploadClient.WithProgress(uploadProgressFunc(func(state uploader.ProgressState) error {
+				req.Progress(index, state.Uploaded, state.Total)
+				return nil
+			}))
+		}
+		file, uploadErr := uploadClient.Upload(ctx, uploader.NewUpload(fileReq.Name, fileReq.Body, fileReq.Size))
+		if uploadErr != nil {
+			return nil, fmt.Errorf("upload %s: %w", fileReq.Name, uploadErr)
+		}
+		var random [8]byte
+		if _, uploadErr = rand.Read(random[:]); uploadErr != nil {
+			return nil, uploadErr
+		}
+		randomID := int64(binary.LittleEndian.Uint64(random[:]))
+		randomIDs = append(randomIDs, randomID)
+		media, uploadErr := s.uploadedAlbumMedia(ctx, peer, file, fileReq)
+		if uploadErr != nil {
+			return nil, uploadErr
+		}
+		items = append(items, tg.InputSingleMedia{Media: media, RandomID: randomID, Message: fileReq.Caption, Entities: fileReq.Entities})
+	}
+	updates, err := api.MessagesSendMultiMedia(ctx, &tg.MessagesSendMultiMediaRequest{Peer: peer, ReplyTo: forwardTopicReply(req.TopicID), MultiMedia: items, Noforwards: req.Protect})
+	if err != nil {
+		return nil, err
+	}
+	return sentMessageIDs(updates, randomIDs), nil
+}
+
+type uploadProgressFunc func(uploader.ProgressState) error
+
+func (f uploadProgressFunc) Chunk(_ context.Context, state uploader.ProgressState) error {
+	return f(state)
+}
+
+// uploadedAlbumMedia converts an uploaded file into the InputMedia reference
+// required by messages.sendMultiMedia. Telegram rejects raw
+// InputMediaUploadedPhoto and InputMediaUploadedDocument in that request.
+func (s *fileSender) uploadedAlbumMedia(ctx context.Context, peer tg.InputPeerClass, file tg.InputFileClass, req SendFileRequest) (tg.InputMediaClass, error) {
+	uploader, ok := s.api.(uploadMediaAPI)
+	if !ok {
+		return nil, fmt.Errorf("telegram API does not support uploadMedia")
+	}
+	media, err := uploader.MessagesUploadMedia(ctx, &tg.MessagesUploadMediaRequest{Peer: peer, Media: uploadedMedia(file, req)})
+	if err != nil {
+		return nil, fmt.Errorf("upload media %s: %w", req.Name, err)
+	}
+	switch value := media.(type) {
+	case *tg.MessageMediaPhoto:
+		photo, ok := value.Photo.(*tg.Photo)
+		if !ok {
+			return nil, errors.New("Telegram returned an empty uploaded photo")
+		}
+		return &tg.InputMediaPhoto{ID: &tg.InputPhoto{ID: photo.ID, AccessHash: photo.AccessHash, FileReference: photo.FileReference}}, nil
+	case *tg.MessageMediaDocument:
+		document, ok := value.Document.(*tg.Document)
+		if !ok {
+			return nil, errors.New("Telegram returned an empty uploaded document")
+		}
+		return &tg.InputMediaDocument{ID: &tg.InputDocument{ID: document.ID, AccessHash: document.AccessHash, FileReference: document.FileReference}}, nil
+	default:
+		return nil, fmt.Errorf("Telegram returned unsupported uploaded media %T", media)
+	}
 }
 
 func (s *fileSender) send(ctx context.Context, req SendFileRequest) (int, error) {
@@ -473,6 +635,35 @@ func sentMessageID(updates tg.UpdatesClass, randomID int64) int {
 		}
 	}
 	return fallback
+}
+
+func sentMessageIDs(updates tg.UpdatesClass, randomIDs []int64) []int {
+	wanted := make(map[int64]int, len(randomIDs))
+	for i, id := range randomIDs {
+		wanted[id] = i
+	}
+	ids := make([]int, len(randomIDs))
+	var list []tg.UpdateClass
+	switch u := updates.(type) {
+	case *tg.Updates:
+		list = u.Updates
+	case *tg.UpdatesCombined:
+		list = u.Updates
+	case *tg.UpdateShort:
+		list = []tg.UpdateClass{u.Update}
+	case *tg.UpdateShortSentMessage:
+		if len(ids) > 0 {
+			ids[0] = u.ID
+		}
+	}
+	for _, update := range list {
+		if mapped, ok := update.(*tg.UpdateMessageID); ok {
+			if index, ok := wanted[mapped.RandomID]; ok {
+				ids[index] = mapped.ID
+			}
+		}
+	}
+	return ids
 }
 
 // Telegram's caption limit, counted in UTF-16 code units like entity offsets.

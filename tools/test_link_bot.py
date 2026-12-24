@@ -1,0 +1,220 @@
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from link_bot import Config, JsonHttp, LinkBotError, LinkTransfer, TelegramBotApi, TgdlApi, parse_message_link
+import urllib.error
+
+
+class FakeTgdl:
+    def __init__(self, grouped_count=1, rows=None):
+        self.grouped_count = grouped_count
+        self.rows = rows or [{"id": 9, "group_id": "-100123", "message_id": 44}]
+        self.submitted = []
+        self.forwarded = []
+        self.albums = []
+        self.download_polls = 0
+
+    def submit_url(self, url):
+        self.submitted.append(url)
+        return {"ok": True, "groupedCount": self.grouped_count}
+
+    def downloads(self):
+        self.download_polls += 1
+        if self.download_polls < 2:
+            return []
+        return self.rows
+
+    def enqueue_forward(self, download_ids, destination):
+        self.forwarded.append((list(download_ids), destination))
+        return {"success": True, "queued": len(download_ids)}
+
+    def forward_group(self, download_ids, destination, timeout, progress=None):
+        self.albums.append((list(download_ids), destination, timeout))
+        return {"success": True, "count": len(download_ids), "method": "upload_album"}
+
+    def forward_queue(self):
+        states = []
+        for row in self.rows:
+            states.append({
+                "messageId": row.get("messageId", row.get("message_id")),
+                "destinationStates": [{"settings": {"destinationGroupId": "-100999"}, "status": "forwarded"}],
+            })
+        return {"items": states}
+
+
+class LinkBotTests(unittest.TestCase):
+    def test_bot_progress_message_uses_send_and_edit(self):
+        api = TelegramBotApi("test-token")
+        calls = []
+
+        def fake_call(method, payload=None, timeout=40):
+            calls.append((method, payload, timeout))
+            if method == "sendMessage":
+                return {"message_id": 17}
+            return True
+
+        api.call = fake_call
+        self.assertEqual(api.send(1, "正在下载 0/1 个媒体。"), 17)
+        api.edit(1, 17, "下载完成 1/1，准备转存。")
+        self.assertEqual([call[0] for call in calls], ["sendMessage", "editMessageText"])
+        self.assertEqual(calls[1][1]["message_id"], 17)
+
+    def test_network_error_is_wrapped_for_polling_loop(self):
+        http = JsonHttp("https://example.invalid")
+
+        class FailingOpener:
+            def open(self, request, timeout=30):
+                raise urllib.error.URLError("TLS handshake failed")
+
+        http.opener = FailingOpener()
+        with self.assertRaisesRegex(LinkBotError, "本机 botnick 服务不可用"):
+            http.request("GET", "/health")
+
+    def test_parse_public(self):
+        link = parse_message_link("https://t.me/example/44")
+        self.assertEqual(link.chat_ref, "@example")
+        self.assertEqual(link.message_id, 44)
+        self.assertIsNone(link.numeric_chat_id)
+
+    def test_parse_private_channel(self):
+        link = parse_message_link("https://t.me/c/123/44")
+        self.assertEqual(link.chat_ref, "-100123")
+        self.assertEqual(link.numeric_chat_id, "-100123")
+
+    def test_reject_non_message(self):
+        with self.assertRaises(LinkBotError):
+            parse_message_link("https://t.me/example")
+
+    def test_process_download_then_forward(self):
+        fake = FakeTgdl()
+        cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=1)
+        progress = []
+        result = LinkTransfer(cfg, fake).process("https://t.me/c/123/44", progress.append)
+        self.assertEqual(result, "转存成功，共 1 个媒体。")
+        self.assertEqual(fake.submitted, ["https://t.me/c/123/44"])
+        self.assertEqual(fake.forwarded, [([9], "-100999")])
+        self.assertTrue(any("下载完成" in text for text in progress))
+        self.assertTrue(any("转存成功" in text for text in progress))
+
+    def test_process_media_group_forwards_all_new_members(self):
+        fake = FakeTgdl(grouped_count=3, rows=[
+            {"id": 9, "group_id": "-100123", "message_id": 42},
+            {"id": 10, "group_id": "-100123", "message_id": 43},
+            {"id": 11, "group_id": "-100123", "message_id": 44},
+        ])
+        cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=1)
+        result = LinkTransfer(cfg, fake).process("https://t.me/c/123/44")
+        self.assertEqual(result, "转存成功，已保持相册分组，共 3 个媒体。")
+        self.assertEqual(fake.albums[0][:2], ([9, 10, 11], "-100999"))
+
+    def test_rejects_album_larger_than_telegram_limit(self):
+        fake = FakeTgdl(grouped_count=11)
+        cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=1)
+        with self.assertRaisesRegex(LinkBotError, "10 项限制"):
+            LinkTransfer(cfg, fake).process("https://t.me/c/123/44")
+        self.assertEqual(fake.forwarded, [])
+        self.assertEqual(fake.albums, [])
+
+    def test_media_group_does_not_mix_other_chat(self):
+        fake = FakeTgdl(grouped_count=2, rows=[
+            {"id": 9, "group_id": "-100123", "message_id": 43},
+            {"id": 10, "group_id": "-100999", "message_id": 44},
+        ])
+        cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=0.01)
+        with patch("link_bot.DOWNLOAD_INACTIVITY_TIMEOUT", 0.01):
+            with self.assertRaises(LinkBotError):
+                LinkTransfer(cfg, fake).process("https://t.me/c/123/44")
+        self.assertEqual(fake.forwarded, [])
+
+    def test_process_real_api_camel_case_download_fields(self):
+        fake = FakeTgdl(grouped_count=2, rows=[
+            {"id": 9, "groupId": "-100123", "messageId": 43},
+            {"id": 10, "groupId": "-100123", "messageId": 44},
+        ])
+        cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=1)
+        result = LinkTransfer(cfg, fake).process("https://t.me/c/123/44")
+        self.assertEqual(result, "转存成功，已保持相册分组，共 2 个媒体。")
+        self.assertEqual(fake.albums[0][:2], ([9, 10], "-100999"))
+
+    def test_media_group_entry_without_media_row(self):
+        fake = FakeTgdl(grouped_count=5, rows=[
+            {"id": 20, "groupId": "-100123", "messageId": 8345},
+            {"id": 21, "groupId": "-100123", "messageId": 8346},
+            {"id": 22, "groupId": "-100123", "messageId": 8347},
+            {"id": 23, "groupId": "-100123", "messageId": 8348},
+            {"id": 24, "groupId": "-100123", "messageId": 8349},
+        ])
+        cfg = Config("token", 1, "password", target_id="-100999", poll_seconds=0, download_timeout=1)
+        result = LinkTransfer(cfg, fake).process("https://t.me/c/123/8344")
+        self.assertEqual(result, "转存成功，已保持相册分组，共 5 个媒体。")
+        self.assertEqual(fake.albums[0][:2], ([20, 21, 22, 23, 24], "-100999"))
+
+    def test_download_wait_allows_progress_after_initial_poll(self):
+        class ProgressTgdl(FakeTgdl):
+            def downloads(self):
+                self.download_polls += 1
+                if self.download_polls == 1:
+                    return []
+                return [{"id": 9, "group_id": "-100123", "message_id": 44, "size": 100}]
+
+        transfer = LinkTransfer(Config("token", 1, "password", poll_seconds=0), ProgressTgdl())
+        with patch("link_bot.DOWNLOAD_INACTIVITY_TIMEOUT", 0.05):
+            rows = transfer._find_downloads(parse_message_link("https://t.me/c/123/44"), set(), 1, time.monotonic())
+        self.assertEqual([row["id"] for row in rows], [9])
+
+    def test_download_wait_fails_after_inactivity(self):
+        class EmptyTgdl(FakeTgdl):
+            def __init__(self):
+                super().__init__(rows=[{"id": 0}])
+
+            def downloads(self):
+                self.download_polls += 1
+                return []
+
+        transfer = LinkTransfer(Config("token", 1, "password", poll_seconds=0), EmptyTgdl())
+        with patch("link_bot.DOWNLOAD_INACTIVITY_TIMEOUT", 0.01):
+            rows = transfer._find_downloads(parse_message_link("https://t.me/c/123/44"), set(), 1, time.monotonic())
+        self.assertEqual(rows, [])
+
+    def test_upload_wait_allows_status_progress_within_window(self):
+        api = TgdlApi.__new__(TgdlApi)
+        api.ensure_login = lambda: None
+        release_submit = threading.Event()
+        status_calls = []
+
+        def request(method, path, payload=None, timeout=30):
+            if method == "POST":
+                release_submit.wait(1)
+                return {"success": True, "count": 1}
+            status_calls.append(len(status_calls))
+            if len(status_calls) >= 3:
+                release_submit.set()
+            return {"current": len(status_calls), "uploaded": len(status_calls) * 10, "bytes": 100, "totalBytes": 100}
+
+        api.request = request
+        with patch("link_bot.time.sleep", return_value=None), patch("link_bot.UPLOAD_INACTIVITY_TIMEOUT", 0.2):
+            result = api.forward_group([9], "-100999", 2)
+        self.assertTrue(result["success"])
+        self.assertGreaterEqual(len(status_calls), 1)
+
+    def test_upload_wait_fails_after_inactivity(self):
+        api = TgdlApi.__new__(TgdlApi)
+        api.ensure_login = lambda: None
+        release_submit = threading.Event()
+
+        def request(method, path, payload=None, timeout=30):
+            if method == "POST":
+                release_submit.wait(2)
+                return {"success": True, "count": 1}
+            return {"current": 0, "uploaded": 0, "bytes": 100, "totalBytes": 100}
+
+        api.request = request
+        with patch("link_bot.UPLOAD_INACTIVITY_TIMEOUT", 0.0):
+            with self.assertRaisesRegex(LinkBotError, "连续 2 分钟没有进展"):
+                api.forward_group([9], "-100999", 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

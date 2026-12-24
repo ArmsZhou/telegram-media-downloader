@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/botnick/telegram-media-downloader/core-service/internal/auth"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/front"
+	"github.com/botnick/telegram-media-downloader/core-service/internal/thumbs"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/ws"
 )
 
@@ -203,6 +203,10 @@ func (a *App) autoPruneMissingFile(r *http.Request, rel string) {
 // stills never seek: ffmpeg "succeeds" past the end of a single image and
 // writes an 8-byte non-WebP stub.
 func renderGalleryThumb(ctx context.Context, source, tmp string, accels []string, video bool) bool {
+	ffmpeg := thumbs.FFmpegPath()
+	if ffmpeg == "" {
+		return false
+	}
 	seeks := [][]string{nil}
 	if video {
 		seeks = [][]string{{"-ss", "1"}, nil}
@@ -216,7 +220,7 @@ func renderGalleryThumb(ctx context.Context, source, tmp string, accels []string
 			}
 			args = append(args, seek...)
 			args = append(args, "-i", source, "-frames:v", "1", "-an", "-vf", "scale='min(320,iw)':-1:flags=fast_bilinear", "-pix_fmt", "yuv420p", "-c:v", "libwebp", "-quality", "62", "-compression_level", "6", "-f", "webp", "-y", tmp)
-			if _, err := exec.CommandContext(ctx, "ffmpeg", args...).CombinedOutput(); err == nil && thumbFileNonEmpty(tmp) {
+			if err := thumbs.RenderWebP(ctx, args, tmp, ""); err == nil && thumbFileNonEmpty(tmp) {
 				return true
 			}
 			if ctx.Err() != nil {

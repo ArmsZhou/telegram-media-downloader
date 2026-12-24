@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -99,8 +98,7 @@ func (a *App) handleThumbStats(w http.ResponseWriter, _ *http.Request) {
 			bytesTotal += st.Size()
 		}
 	}
-	_, err := exec.LookPath("ffmpeg")
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "ffmpegAvailable": err == nil, "allowedWidths": []int{thumbWidth}, "count": count, "bytes": bytesTotal})
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "ffmpegAvailable": thumbs.FFmpegPath() != "", "webpEncoderAvailable": thumbs.WebPEncoderAvailable(), "ffmpegPath": thumbs.FFmpegPath(), "allowedWidths": []int{thumbWidth}, "count": count, "bytes": bytesTotal})
 }
 
 func (a *App) handleThumbList(w http.ResponseWriter, r *http.Request) {

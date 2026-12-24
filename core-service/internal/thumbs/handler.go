@@ -62,6 +62,106 @@ type Handler struct {
 	waiting chan struct{}
 }
 
+// FFmpegPath resolves ffmpeg for both the HTTP handler and the dashboard
+// capability check. Air and other macOS launchers may provide a minimal PATH,
+// while Homebrew installs ffmpeg outside that PATH.
+func FFmpegPath() string {
+	if configured := strings.TrimSpace(os.Getenv("FFMPEG_PATH")); configured != "" {
+		if st, err := os.Stat(configured); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
+			return configured
+		}
+	}
+	if resolved, err := exec.LookPath("ffmpeg"); err == nil {
+		return resolved
+	}
+	for _, candidate := range []string{"/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"} {
+		if st, err := os.Stat(candidate); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// CWebPPath resolves the standalone WebP encoder used when a platform ffmpeg
+// build decodes media but omits the libwebp encoder.
+func CWebPPath() string {
+	if resolved, err := exec.LookPath("cwebp"); err == nil {
+		return resolved
+	}
+	for _, candidate := range []string{"/opt/homebrew/bin/cwebp", "/usr/local/bin/cwebp", "/usr/bin/cwebp"} {
+		if st, err := os.Stat(candidate); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func ffmpegWebPEncoderAvailable(bin string) bool {
+	// A caller-supplied test or operator binary is treated as authoritative.
+	// The normal Air launch path probes the binary so Homebrew builds without
+	// libwebp can use cwebp below.
+	if strings.TrimSpace(os.Getenv("FFMPEG_PATH")) != "" {
+		return true
+	}
+	out, err := exec.Command(bin, "-hide_banner", "-encoders").Output()
+	return err == nil && strings.Contains(string(out), "libwebp")
+}
+
+// WebPEncoderAvailable reports whether thumbnails can be encoded on this host.
+func WebPEncoderAvailable() bool {
+	bin := FFmpegPath()
+	return bin != "" && (ffmpegWebPEncoderAvailable(bin) || CWebPPath() != "")
+}
+
+// RenderWebP runs an ffmpeg command that normally writes WebP and falls back
+// to ffmpeg PNG output plus cwebp when libwebp is absent.
+func RenderWebP(ctx context.Context, args []string, output, requested string) error {
+	bin := strings.TrimSpace(requested)
+	if bin == "" {
+		bin = FFmpegPath()
+	}
+	if bin == "" {
+		return errors.New("ffmpeg: executable not found")
+	}
+	if requested != "" || ffmpegWebPEncoderAvailable(bin) {
+		return runFFmpeg(ctx, args, bin)
+	}
+	cwebp := CWebPPath()
+	if cwebp == "" {
+		return errors.New("ffmpeg: libwebp encoder and cwebp are unavailable")
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(output), ".tgdl-thumb-*.png")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	defer os.Remove(tmpPath)
+	pngArgs := appendPNGOutput(args, tmpPath)
+	if err := runFFmpeg(ctx, pngArgs, bin); err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, cwebp, "-quiet", "-q", "62", tmpPath, "-o", output)
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("cwebp: %w", err)
+	}
+	return nil
+}
+
+func appendPNGOutput(args []string, output string) []string {
+	for i, arg := range args {
+		if arg == "-c:v" && i+1 < len(args) {
+			out := append([]string(nil), args[:i]...)
+			out = append(out, "-c:v", "png", "-f", "image2", "-y", output)
+			return out
+		}
+	}
+	return append(append([]string(nil), args...), "-f", "image2", "-y", output)
+}
+
 func (h *Handler) init() {
 	h.once.Do(func() {
 		workers := h.Workers
@@ -225,13 +325,13 @@ func renderVideo(ctx context.Context, input, output string, width int, requested
 		out = append(out, "-ss", strconv.Itoa(sec), "-i", input, "-frames:v", "1", "-an", "-vf", filter, "-pix_fmt", "yuv420p", "-c:v", "libwebp", "-quality", "62", "-compression_level", "6", "-f", "webp", "-y", output)
 		return out
 	}
-	if err := runFFmpeg(ctx, args(1), requested); err == nil && nonEmpty(output) {
+	if err := RenderWebP(ctx, args(1), output, requested); err == nil && nonEmpty(output) {
 		return nil
 	} else if err != nil && ctx.Err() != nil {
 		return err
 	}
 	_ = os.Remove(output)
-	if err := runFFmpeg(ctx, args(0), requested); err != nil {
+	if err := RenderWebP(ctx, args(0), output, requested); err != nil {
 		_ = os.Remove(output)
 		return err
 	}
@@ -254,7 +354,7 @@ func renderStill(ctx context.Context, input, output string, width int, requested
 		"-c:v", "libwebp", "-quality", "62", "-compression_level", "6",
 		"-f", "webp", "-y", output,
 	)
-	if err := runFFmpeg(ctx, args, requested); err != nil {
+	if err := RenderWebP(ctx, args, output, requested); err != nil {
 		_ = os.Remove(output)
 		return err
 	}
@@ -272,12 +372,8 @@ func nonEmpty(path string) bool {
 func runFFmpeg(ctx context.Context, args []string, requested string) error {
 	bin := strings.TrimSpace(requested)
 	if bin == "" {
-		bin = strings.TrimSpace(os.Getenv("FFMPEG_PATH"))
-	}
-	if bin == "" {
-		var err error
-		bin, err = exec.LookPath("ffmpeg")
-		if err != nil {
+		bin = FFmpegPath()
+		if bin == "" {
 			return errors.New("ffmpeg: executable not found")
 		}
 	}

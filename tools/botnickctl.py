@@ -71,22 +71,24 @@ class Supervisor:
     if n in self.procs:
      proc,writer=self.procs[n]; rc=proc.poll()
      if rc is not None:
-      writer.close(); c=s['children'][n]; runtime=max(0,now()-c.get('started_at',now())); ex={'time':now(),'returncode':rc,'signal':-rc if rc<0 else None,'runtime':runtime,'expected':False}; c.update({'running':False,'pid':None,'last_exit':ex}); c.setdefault('recent_exits',[]).append(ex); c['recent_exits']=c['recent_exits'][-10:]; c['restarts']=c.get('restarts',0)+1; self.procs.pop(n); p['pids'][n].unlink(missing_ok=True); self.restart_at[n]=now()+self.delay(c['restarts']-1); atomic_json(p['state'],s); log(p['supervisor_log'],f'{n} exited rc={rc}, restarting')
+      writer.close(); c=s['children'][n]; runtime=max(0,now()-c.get('started_at',now())); ex={'time':now(),'returncode':rc,'signal':-rc if rc<0 else None,'runtime':runtime,'expected':False}; c.update({'running':False,'pid':None,'last_exit':ex}); c.setdefault('recent_exits',[]).append(ex); c['recent_exits']=c['recent_exits'][-10:]; c['restarts']=c.get('restarts',0)+1; stable=float(os.environ.get('BOTNICK_STABLE_SECONDS','60')); c['consecutive_failures']=0 if runtime>=stable else c.get('consecutive_failures',0)+1; self.procs.pop(n); p['pids'][n].unlink(missing_ok=True); delay=self.delay(max(0,c['consecutive_failures']-1)); c['backoff_seconds']=delay; self.restart_at[n]=now()+delay; atomic_json(p['state'],s); log(p['supervisor_log'],f'{n} exited rc={rc}, restarting in {delay}s')
     for n in CHILD_NAMES:
      if n not in self.procs and not self.stop_requested and now()>=self.restart_at.get(n,0): self.spawn(n,s); self.restart_at.pop(n,None); atomic_json(p['state'],s)
     time.sleep(.1)
   for n,(proc,w) in list(self.procs.items()):
-   c=s['children'][n]; c['expected']=True; c['stopped_at']=now(); c['last_exit']={'time':now(),'returncode':proc.poll(),'signal':None,'runtime':max(0,now()-c.get('started_at',now())),'expected':True}
+   c=s['children'][n]; c['expected']=True; c['stopped_at']=now()
    if proc.poll() is None:
-    try:proc.terminate()
-    except OSError:pass
+    try: proc.terminate()
+    except OSError: pass
   deadline=now()+float(os.environ.get('BOTNICK_STOP_TIMEOUT','10'))
-  while any(x[0].poll() is None for x in self.procs.values()) and now()<deadline:time.sleep(.1)
+  while any(x[0].poll() is None for x in self.procs.values()) and now()<deadline: time.sleep(.1)
   for n,(proc,w) in self.procs.items():
    if proc.poll() is None:
-    try:proc.kill()
-    except OSError:pass
-   w.close(); p['pids'][n].unlink(missing_ok=True); s['children'][n]['running']=False; s['children'][n]['pid']=None
+    try: proc.kill()
+    except OSError: pass
+   rc=proc.poll(); sig=-rc if rc is not None and rc<0 else None
+   w.close(); p['pids'][n].unlink(missing_ok=True); c=s['children'][n]; c.update({'running':False,'pid':None,'stopped_at':c.get('stopped_at',now()),'last_exit':{'time':now(),'returncode':rc,'signal':sig,'runtime':max(0,now()-c.get('started_at',now())),'expected':True}})
+   atomic_json(p['state'],s)
   s['supervisor'].update({'running':False,'stopped_at':now()}); atomic_json(p['state'],s); p['supervisor_pid'].unlink(missing_ok=True); log(p['supervisor_log'],'stopped'); return 0
 def snapshot():
  p=paths(); s=read_state(p); sp=s.get('supervisor',{}); sp['running']=bool(sp.get('pid') and pid_alive(sp.get('pid'))); out={'supervisor':sp,'children':{}}
@@ -127,14 +129,18 @@ def main(argv=None):
    if not cp and p['pids'][n].exists():
     try:cp=json.loads(p['pids'][n].read_text()).get('pid')
     except Exception:cp=None
+   exit_sig=None
    if cp and pid_alive(cp):
-    try:os.kill(cp,signal.SIGTERM)
+    try:os.kill(cp,signal.SIGTERM); exit_sig=signal.SIGTERM
     except OSError:pass
     end=now()+3
     while pid_alive(cp) and now()<end:time.sleep(.05)
     if pid_alive(cp):
-     try:os.kill(cp,signal.SIGKILL)
+     try:os.kill(cp,signal.SIGKILL); exit_sig=signal.SIGKILL
      except OSError:pass
+   c=read_state(p).get('children',{}).get(n,{})
+   c.update({'running':False,'pid':None,'expected':True,'stopped_at':now(),'last_exit':{'time':now(),'returncode':(-exit_sig if exit_sig else None),'signal':(exit_sig if exit_sig else None),'expected':True}})
+   st=read_state(p); st.setdefault('children',{})[n]=c; st.setdefault('supervisor',{}).update({'running':False,'stopped_at':now()}); atomic_json(p['state'],st)
    p['pids'][n].unlink(missing_ok=True)
   p['supervisor_pid'].unlink(missing_ok=True); print('stopped' if pid else 'not running'); return 0
  if a.cmd=='restart': main(['stop']); return main(['start'])
@@ -144,7 +150,8 @@ def main(argv=None):
   for fp in [p['supervisor_log'],*p['logs_by'].values()]: print(f'== {fp} =='); print(''.join(fp.read_text(errors='replace').splitlines(True)[-50:]),end='') if fp.exists() else None
   return 0
  if a.cmd=='health':
-  d=snapshot(); url=os.environ.get('BOTNICK_TGDL_HEALTH_URL','http://127.0.0.1:'+os.environ.get('BOTNICK_TGDL_PORT','37591')+'/health'); ok=True
+  d=snapshot(); url=os.environ.get('BOTNICK_TGDL_HEALTH_URL','http://127.0.0.1:'+os.environ.get('BOTNICK_TGDL_PORT','37591')+'/health'); ok=bool(d['supervisor'].get('running'))
+  if not ok: print('supervisor is not running')
   try:
    with urllib.request.urlopen(url,timeout=.8) as r:ok=200<=r.status<300
   except Exception as e: print('tgdl-server health failed:',e); ok=False

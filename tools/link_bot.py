@@ -576,7 +576,9 @@ class LinkTransfer:
             upload_timeout = max(self.config.download_timeout + 120, total_bytes / 16_384.0 + 120.0)
             file_names = [_text_field(row, "name", "fileName", "file_name") for row in rows]
             status_callback = lambda status: self._report(progress, status)
-            state_callback = lambda state: self._emit("upload", "progress", album_id=self._album_identifier or self._album_id(rows), **state)
+            def state_callback(state: dict[str, Any]) -> None:
+                self._completed_count = max(self._completed_count, min(int(state.get("done_count") or 0), len(rows)))
+                self._emit("upload", "progress", album_id=self._album_identifier or self._album_id(rows), **state)
             try:
                 result = self.tgdl.forward_group(ids, self.config.target_id, upload_timeout, status_callback, file_names, state_callback)
             except TypeError as exc:

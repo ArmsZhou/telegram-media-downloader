@@ -527,12 +527,19 @@ class LinkTransfer:
         self._task_id = task_id
         self._total_count = 1
         self._completed_count = 0
+        self._album_identifier = None
+        self._last_filename = None
+        self._total_bytes = None
         try:
             result = self._process(raw_url, progress)
-            self._emit("final", "ok", done_count=self._total_count, total_count=self._total_count)
+            self._emit("final", "ok", album_id=self._album_identifier, filename=self._last_filename,
+                       bytes_current=self._total_bytes, bytes_total=self._total_bytes,
+                       done_count=self._total_count, total_count=self._total_count)
             return result
         except Exception as exc:
-            self._emit("final", "failed", error=exc, done_count=self._completed_count, total_count=self._total_count)
+            self._emit("final", "failed", album_id=self._album_identifier, filename=self._last_filename,
+                       bytes_current=self._total_bytes, bytes_total=self._total_bytes, error=exc,
+                       done_count=self._completed_count, total_count=self._total_count)
             raise
 
     def _process(self, raw_url: str, progress: Callable[[str], None] | None = None) -> str:
@@ -557,6 +564,10 @@ class LinkTransfer:
         rows = self._find_downloads(link, before, grouped_count, started, progress, grouped_message_ids, self._album_identifier)
         if not rows:
             raise LinkBotError("下载完成但没有找到新的媒体记录。")
+        if grouped_count > 1 and self._album_identifier is None:
+            self._album_identifier = self._album_id(rows)
+        self._last_filename = _text_field(rows[-1], "name", "fileName", "file_name") or None
+        self._total_bytes = sum(_int_field(row, "size", "fileSize", "file_size") or 0 for row in rows) or None
         self._report(progress, f"下载完成 {len(rows)}/{grouped_count}，准备转存。")
         ids = [int(row.get("id", 0)) for row in rows]
         if any(item <= 0 for item in ids):
@@ -567,7 +578,7 @@ class LinkTransfer:
         group_forward = getattr(self.tgdl, "forward_group", None)
         if grouped_count > 1 and callable(group_forward):
             self._report(progress, f"正在转存整组 0/{len(rows)} 个媒体。")
-            total_bytes = sum(_int_field(row, "size", "fileSize", "file_size") or 0 for row in rows)
+            total_bytes = self._total_bytes or 0
             # Large videos need a longer HTTP context. Keep a bounded but
             # size-aware budget so the server is not canceled mid-upload.
             # Match the server-side album budget.  The previous throughput
@@ -578,6 +589,8 @@ class LinkTransfer:
             status_callback = lambda status: self._report(progress, status)
             def state_callback(state: dict[str, Any]) -> None:
                 self._completed_count = max(self._completed_count, min(int(state.get("done_count") or 0), len(rows)))
+                if state.get("filename"):
+                    self._last_filename = state["filename"]
                 self._emit("upload", "progress", album_id=self._album_identifier or self._album_id(rows), **state)
             result = self.tgdl.forward_group(ids, self.config.target_id, upload_timeout, status_callback, file_names, state_callback)
             if result.get("success") is not True or int(result.get("count") or 0) != len(rows):

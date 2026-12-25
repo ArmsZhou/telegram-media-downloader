@@ -102,7 +102,8 @@ class LinkBotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "events.jsonl"
             logger = BusinessJsonlLogger(path)
-            transfer = LinkTransfer(Config("token", 1, "password", target_id="-100999", poll_seconds=0), FakeTgdl(), logger)
+            tgdl = FakeTgdl(rows=[{"id": 9, "group_id": "-100123", "message_id": 44, "name": "single.mp4", "size": 7}])
+            transfer = LinkTransfer(Config("token", 1, "password", target_id="-100999", poll_seconds=0), tgdl, logger)
             transfer.process("https://t.me/channel/44")
             rows = [json.loads(line) for line in path.read_text().splitlines()]
             self.assertTrue(any(row["phase"] == "download" for row in rows))
@@ -110,6 +111,9 @@ class LinkBotTests(unittest.TestCase):
             finals = [row for row in rows if row["phase"] == "final"]
             self.assertEqual(len(finals), 1)
             self.assertEqual((finals[0]["done_count"], finals[0]["total_count"]), (1, 1))
+            self.assertIsNone(finals[0]["album_id"])
+            self.assertEqual(finals[0]["filename"], "single.mp4")
+            self.assertEqual((finals[0]["bytes_current"], finals[0]["bytes_total"]), (7, 7))
             upload = [row for row in rows if row["phase"] == "upload"]
             self.assertTrue(upload)
             self.assertEqual((upload[-1]["done_count"], upload[-1]["total_count"]), (1, 1))
@@ -117,8 +121,8 @@ class LinkBotTests(unittest.TestCase):
     def test_process_album_logs_upload_fields_and_counts(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "events.jsonl"
-            rows = [{"id": 9, "group_id": "-100123", "message_id": 43, "name": "a.mp4"},
-                    {"id": 10, "group_id": "-100123", "message_id": 44, "name": "b.mp4"}]
+            rows = [{"id": 9, "group_id": "-100123", "message_id": 43, "name": "a.mp4", "size": 7},
+                    {"id": 10, "group_id": "-100123", "message_id": 44, "name": "b.mp4", "size": 8}]
             logger = BusinessJsonlLogger(path)
             transfer = LinkTransfer(Config("token", 1, "password", target_id="-100999", poll_seconds=0), FakeTgdl(2, rows), logger)
             transfer.process("https://t.me/channel/44")
@@ -133,6 +137,9 @@ class LinkBotTests(unittest.TestCase):
             finals = [row for row in events if row["phase"] == "final"]
             self.assertEqual(len(finals), 1)
             self.assertEqual((finals[0]["status"], finals[0]["done_count"], finals[0]["total_count"]), ("ok", 2, 2))
+            self.assertEqual(finals[0]["album_id"], "-100123")
+            self.assertTrue(finals[0]["filename"])
+            self.assertEqual(finals[0]["bytes_total"], 15)
             self.assertEqual(len({row["task_id"] for row in finals}), 1)
 
     def test_process_album_failure_logs_one_redacted_final_with_partial_count(self):
@@ -152,6 +159,7 @@ class LinkBotTests(unittest.TestCase):
             self.assertEqual(len(finals), 1)
             self.assertEqual(finals[0]["status"], "failed")
             self.assertEqual((finals[0]["done_count"], finals[0]["total_count"]), (1, 2))
+            self.assertEqual(finals[0]["album_id"], "-100123")
             self.assertNotIn("123456", finals[0]["error"] or "")
             self.assertFalse(any(row["status"] == "ok" for row in finals))
 

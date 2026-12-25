@@ -47,6 +47,14 @@ def _safe_log_text(value: Any, limit: int = 160) -> str | None:
     return text[:limit] or None
 
 
+def _safe_album_id(value: Any, limit: int = 64) -> str | None:
+    """Keep album identifiers intact while removing control characters."""
+    if value is None:
+        return None
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", str(value)).strip()
+    return text[:limit] or None
+
+
 class BusinessJsonlLogger:
     """Best-effort, bounded JSONL logger for transfer business events."""
     def __init__(self, path: str | Path | None = None, max_bytes: int = 2 * 1024 * 1024, backups: int = 3):
@@ -70,7 +78,7 @@ class BusinessJsonlLogger:
                     self._last_progress[key] = now
             row = {
                 "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "task_id": str(task_id), "album_id": _safe_log_text(album_id), "phase": phase,
+                "task_id": str(task_id), "album_id": _safe_album_id(album_id), "phase": phase,
                 "filename": _safe_log_text(filename), "bytes_current": _int_or_none(bytes_current),
                 "bytes_total": _int_or_none(bytes_total), "bytes_per_sec": _number_or_none(bytes_per_sec),
                 "done_count": _int_or_none(done_count), "total_count": _int_or_none(total_count),
@@ -356,7 +364,7 @@ class TgdlApi(JsonHttp):
         self.ensure_login()
         return self.request("POST", "/api/forward-queue", {"ids": download_ids, "destination": destination}, timeout=30)
 
-    def forward_group(self, download_ids: list[int], destination: str, timeout: float, progress: Callable[[str], None] | None = None, file_names: list[str] | None = None) -> dict[str, Any]:
+    def forward_group(self, download_ids: list[int], destination: str, timeout: float, progress: Callable[[str], None] | None = None, file_names: list[str] | None = None, on_progress_state: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         """Send a downloaded media group as one Telegram album."""
         self.ensure_login()
         progress_id = str(time.time_ns())
@@ -429,6 +437,17 @@ class TgdlApi(JsonHttp):
                             lines.append(f"⏳ {name} · 等待上传")
                     lines.append(f"总进度 {human_bytes(aggregate)}/{human_bytes(total_bytes)}（{percent}%）")
                     text = "\n".join(lines)
+                    if on_progress_state is not None:
+                        try:
+                            index = current - 1
+                            filename = names[index] if 0 <= index < len(names) else None
+                            on_progress_state({
+                                "filename": filename, "bytes_current": aggregate,
+                                "bytes_total": total_bytes, "bytes_per_sec": speed,
+                                "done_count": min(current, total), "total_count": total,
+                            })
+                        except Exception:
+                            pass
                 elif stage == "fallback":
                     text = f"⚠️ Telegram 拒绝成组发送，正在逐个上传 {current}/{total} 个媒体。"
                 elif stage == "complete":
@@ -506,12 +525,14 @@ class LinkTransfer:
     def process(self, raw_url: str, progress: Callable[[str], None] | None = None) -> str:
         task_id = str(uuid.uuid4())
         self._task_id = task_id
+        self._total_count = 1
+        self._completed_count = 0
         try:
             result = self._process(raw_url, progress)
-            self._emit("final", "ok", done_count=1, total_count=1)
+            self._emit("final", "ok", done_count=self._total_count, total_count=self._total_count)
             return result
         except Exception as exc:
-            self._emit("final", "failed", error=exc, done_count=0, total_count=1)
+            self._emit("final", "failed", error=exc, done_count=self._completed_count, total_count=self._total_count)
             raise
 
     def _process(self, raw_url: str, progress: Callable[[str], None] | None = None) -> str:
@@ -522,6 +543,8 @@ class LinkTransfer:
         before = {record_id for row in self.tgdl.downloads() if (record_id := _int_field(row, "id")) is not None}
         accepted = self.tgdl.submit_url(link.raw)
         grouped_count = int(accepted.get("groupedCount") or 1)
+        self._total_count = grouped_count
+        self._album_identifier = accepted.get("groupedId")
         if grouped_count > 10:
             raise LinkBotError("这组媒体超过 Telegram 相册的 10 项限制，已停止转存。")
         grouped_message_ids = {
@@ -531,7 +554,7 @@ class LinkTransfer:
         }
         self._report(progress, f"📥 下载相册 · 0/{grouped_count} 个媒体。")
         self._emit("download", "progress", album_id=accepted.get("groupedId"), done_count=0, total_count=grouped_count)
-        rows = self._find_downloads(link, before, grouped_count, started, progress, grouped_message_ids)
+        rows = self._find_downloads(link, before, grouped_count, started, progress, grouped_message_ids, self._album_identifier)
         if not rows:
             raise LinkBotError("下载完成但没有找到新的媒体记录。")
         self._report(progress, f"下载完成 {len(rows)}/{grouped_count}，准备转存。")
@@ -552,16 +575,18 @@ class LinkTransfer:
             # still uploading, which surfaced as context canceled.
             upload_timeout = max(self.config.download_timeout + 120, total_bytes / 16_384.0 + 120.0)
             file_names = [_text_field(row, "name", "fileName", "file_name") for row in rows]
-            result = self.tgdl.forward_group(
-                ids,
-                self.config.target_id,
-                upload_timeout,
-                lambda status: self._report(progress, status),
-                file_names,
-            )
-            self._emit("upload", "progress", album_id=self._album_id(rows), done_count=len(rows), total_count=len(rows))
+            status_callback = lambda status: self._report(progress, status)
+            state_callback = lambda state: self._emit("upload", "progress", album_id=self._album_identifier or self._album_id(rows), **state)
+            try:
+                result = self.tgdl.forward_group(ids, self.config.target_id, upload_timeout, status_callback, file_names, state_callback)
+            except TypeError as exc:
+                # Keep compatibility with older test doubles and API adapters.
+                if "positional" not in str(exc) and "argument" not in str(exc):
+                    raise
+                result = self.tgdl.forward_group(ids, self.config.target_id, upload_timeout, status_callback, file_names)
             if result.get("success") is not True or int(result.get("count") or 0) != len(rows):
                 raise LinkBotError("整组转存未完成。")
+            self._completed_count = len(rows)
             if result.get("method") == "upload_album_fallback":
                 result_text = f"⚠️ Telegram 拒绝原始相册，已按兼容媒体类型分组并补发成功，共 {len(rows)} 个媒体。"
             else:
@@ -570,7 +595,7 @@ class LinkTransfer:
             return result_text
         self.tgdl.enqueue_forward(ids, self.config.target_id)
         result = self._wait_forward(link, [message_id for message_id in message_ids if message_id is not None], started, progress)
-        self._emit("upload", "progress", album_id=self._album_id(rows), done_count=len(rows), total_count=len(rows))
+        self._completed_count = len(rows)
         self._report(progress, result)
         return result
 
@@ -592,7 +617,7 @@ class LinkTransfer:
         if logger is not None:
             logger.emit(task_id=getattr(self, "_task_id", "unknown"), phase=phase, status=status, **fields)
 
-    def _find_downloads(self, link: MessageLink, before: set[int], grouped_count: int, started: float, progress: Callable[[str], None] | None = None, grouped_message_ids: set[int] | None = None) -> list[dict[str, Any]]:
+    def _find_downloads(self, link: MessageLink, before: set[int], grouped_count: int, started: float, progress: Callable[[str], None] | None = None, grouped_message_ids: set[int] | None = None, album_id: Any = None) -> list[dict[str, Any]]:
         last_count = -1
         last_progress = time.monotonic()
         best_count = 0
@@ -694,7 +719,7 @@ class LinkTransfer:
                                 "\n".join(lines),
                             )
                             self._emit(
-                                "download", "progress", album_id=link.numeric_chat_id,
+                                "download", "progress", album_id=album_id,
                                 filename=current_name, bytes_current=aggregate_bytes,
                                 bytes_total=total_bytes, bytes_per_sec=speed,
                                 done_count=len(candidates), total_count=grouped_count,

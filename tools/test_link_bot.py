@@ -7,11 +7,18 @@ import time
 import unittest
 from unittest.mock import patch
 
-from link_bot import BOT_COMMANDS, BusinessJsonlLogger, Config, JsonHttp, LinkBotError, LinkTransfer, LocalServiceUnavailable, NetworkError, ProgressReporter, TelegramApiError, TelegramBotApi, TgdlApi, handle_command, parse_message_link
+from link_bot import BOT_COMMANDS, BusinessJsonlLogger, Config, JsonHttp, LinkBotError, LinkTransfer, LocalServiceUnavailable, NetworkError, ProgressReporter, TelegramApiError, TelegramBotApi, TgdlApi, handle_command, parse_message_link, _safe_log_text
 import urllib.error
 
 
 class BusinessJsonlLoggerTests(unittest.TestCase):
+    def test_album_number_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            BusinessJsonlLogger(path).emit(task_id="t", phase="download", status="progress", album_id="-100123456789")
+            row = json.loads(path.read_text())
+            self.assertEqual(row["album_id"], "-100123456789")
+            self.assertEqual(_safe_log_text("-100123456789"), "-[redacted-number]")
     def test_default_path_is_user_library_path(self):
         logger = BusinessJsonlLogger()
         self.assertEqual(str(logger.path), str(Path.home() / "Library/Application Support/BotnickTGDL/logs/botnick.jsonl"))
@@ -396,6 +403,24 @@ class LinkBotTests(unittest.TestCase):
             result = api.forward_group([9], "-100999", 2)
         self.assertTrue(result["success"])
         self.assertGreaterEqual(len(status_calls), 1)
+
+    def test_upload_state_callback_contains_transfer_fields(self):
+        api = TgdlApi.__new__(TgdlApi)
+        api.ensure_login = lambda: None
+        release_submit = threading.Event()
+        states = []
+        def request(method, path, payload=None, timeout=30):
+            if method == "POST":
+                release_submit.wait(1)
+                return {"success": True, "count": 1}
+            release_submit.set()
+            return {"current": 1, "uploaded": 50, "bytes": 100, "totalBytes": 100, "stage": "uploading"}
+        api.request = request
+        with patch("link_bot.time.sleep", return_value=None):
+            api.forward_group([9], "-100999", 2, file_names=["clip.mp4"], on_progress_state=states.append)
+        self.assertTrue(states)
+        self.assertEqual(states[0]["filename"], "clip.mp4")
+        self.assertEqual(states[0]["bytes_current"], 50)
 
     def test_upload_budget_is_not_capped_at_thirty_minutes(self):
         fake = FakeTgdl(grouped_count=2, rows=[

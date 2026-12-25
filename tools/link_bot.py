@@ -18,6 +18,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import datetime
+import uuid
 from http.cookiejar import CookieJar
 from typing import Any, Callable
 from pathlib import Path
@@ -30,6 +32,77 @@ STATE_PATH = Path(__file__).with_name("linkbot-state.json")
 # make progress.  Tests override these constants with a short interval.
 DOWNLOAD_INACTIVITY_TIMEOUT = 120.0
 UPLOAD_INACTIVITY_TIMEOUT = 120.0
+
+
+def _safe_log_text(value: Any, limit: int = 160) -> str | None:
+    """Remove paths, control characters and common credentials from log text."""
+    if value is None:
+        return None
+    text = str(value).replace("\\", "/")
+    text = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "[redacted-token]", text, flags=re.I)
+    text = re.sub(r"\b\d{6,}\b", "[redacted-number]", text)
+    text = re.sub(r"https?://[^\s?]+(?:\?[^\s]*)?", "[redacted-url]", text, flags=re.I)
+    text = text.rsplit("/", 1)[-1]
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text).strip()
+    return text[:limit] or None
+
+
+class BusinessJsonlLogger:
+    """Best-effort, bounded JSONL logger for transfer business events."""
+    def __init__(self, path: str | Path | None = None, max_bytes: int = 2 * 1024 * 1024, backups: int = 3):
+        self.path = Path(path) if path is not None else Path.home() / "Library" / "Application Support" / "BotnickTGDL" / "logs" / "botnick.jsonl"
+        self.max_bytes, self.backups = max(1024, int(max_bytes)), max(0, int(backups))
+        self._lock = threading.Lock()
+        self._last_progress: dict[tuple[str, str], float] = {}
+
+    def emit(self, *, task_id: str, phase: str, status: str, album_id: Any = None,
+             filename: Any = None, bytes_current: Any = None, bytes_total: Any = None,
+             bytes_per_sec: Any = None, done_count: Any = None, total_count: Any = None,
+             error: Any = None) -> None:
+        try:
+            now = time.monotonic()
+            if status == "progress":
+                key = (str(task_id), phase)
+                with self._lock:
+                    previous = self._last_progress.get(key)
+                    if previous is not None and now - previous < 1.0:
+                        return
+                    self._last_progress[key] = now
+            row = {
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "task_id": str(task_id), "album_id": _safe_log_text(album_id), "phase": phase,
+                "filename": _safe_log_text(filename), "bytes_current": _int_or_none(bytes_current),
+                "bytes_total": _int_or_none(bytes_total), "bytes_per_sec": _number_or_none(bytes_per_sec),
+                "done_count": _int_or_none(done_count), "total_count": _int_or_none(total_count),
+                "status": status, "error": _safe_log_text(error),
+            }
+            encoded = (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            with self._lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self.path.exists() and self.path.stat().st_size + len(encoded) > self.max_bytes:
+                    for index in range(self.backups, 0, -1):
+                        source = self.path.with_name(self.path.name + (f".{index - 1}" if index > 1 else ""))
+                        target = self.path.with_name(self.path.name + f".{index}")
+                        if source.exists():
+                            source.replace(target)
+                with self.path.open("ab") as handle:
+                    handle.write(encoded)
+        except Exception:
+            pass
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return None if value is None or value == "" else int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _number_or_none(value: Any) -> float | int | None:
+    try:
+        return None if value is None or value == "" else float(value)
+    except (TypeError, ValueError):
+        return None
 
 # Telegram shows these entries in the bot command menu. Keep descriptions short
 # enough for mobile clients while making the private, owner-only scope clear.
@@ -425,11 +498,23 @@ class Config:
 
 
 class LinkTransfer:
-    def __init__(self, config: Config, tgdl: TgdlApi):
+    def __init__(self, config: Config, tgdl: TgdlApi, business_logger: BusinessJsonlLogger | None = None):
         self.config = config
         self.tgdl = tgdl
+        self.business_logger = business_logger
 
     def process(self, raw_url: str, progress: Callable[[str], None] | None = None) -> str:
+        task_id = str(uuid.uuid4())
+        self._task_id = task_id
+        try:
+            result = self._process(raw_url, progress)
+            self._emit("final", "ok", done_count=1, total_count=1)
+            return result
+        except Exception as exc:
+            self._emit("final", "failed", error=exc, done_count=0, total_count=1)
+            raise
+
+    def _process(self, raw_url: str, progress: Callable[[str], None] | None = None) -> str:
         link = parse_message_link(raw_url)
         started = time.monotonic()
         # Snapshot catalog IDs before submitting. This keeps an unrelated
@@ -445,6 +530,7 @@ class LinkTransfer:
             if str(value).isdigit() and int(value) > 0
         }
         self._report(progress, f"📥 下载相册 · 0/{grouped_count} 个媒体。")
+        self._emit("download", "progress", album_id=accepted.get("groupedId"), done_count=0, total_count=grouped_count)
         rows = self._find_downloads(link, before, grouped_count, started, progress, grouped_message_ids)
         if not rows:
             raise LinkBotError("下载完成但没有找到新的媒体记录。")
@@ -473,6 +559,7 @@ class LinkTransfer:
                 lambda status: self._report(progress, status),
                 file_names,
             )
+            self._emit("upload", "progress", album_id=self._album_id(rows), done_count=len(rows), total_count=len(rows))
             if result.get("success") is not True or int(result.get("count") or 0) != len(rows):
                 raise LinkBotError("整组转存未完成。")
             if result.get("method") == "upload_album_fallback":
@@ -483,6 +570,7 @@ class LinkTransfer:
             return result_text
         self.tgdl.enqueue_forward(ids, self.config.target_id)
         result = self._wait_forward(link, [message_id for message_id in message_ids if message_id is not None], started, progress)
+        self._emit("upload", "progress", album_id=self._album_id(rows), done_count=len(rows), total_count=len(rows))
         self._report(progress, result)
         return result
 
@@ -490,6 +578,19 @@ class LinkTransfer:
     def _report(progress: Callable[[str], None] | None, text: str) -> None:
         if progress is not None:
             progress(text)
+
+    @staticmethod
+    def _album_id(rows: list[dict[str, Any]]) -> Any:
+        for row in rows:
+            for name in ("grouped_id", "groupedId", "groupId", "group_id"):
+                if row.get(name) is not None:
+                    return row.get(name)
+        return None
+
+    def _emit(self, phase: str, status: str, **fields: Any) -> None:
+        logger = self.business_logger
+        if logger is not None:
+            logger.emit(task_id=getattr(self, "_task_id", "unknown"), phase=phase, status=status, **fields)
 
     def _find_downloads(self, link: MessageLink, before: set[int], grouped_count: int, started: float, progress: Callable[[str], None] | None = None, grouped_message_ids: set[int] | None = None) -> list[dict[str, Any]]:
         last_count = -1
@@ -591,6 +692,12 @@ class LinkTransfer:
                             self._report(
                                 progress,
                                 "\n".join(lines),
+                            )
+                            self._emit(
+                                "download", "progress", album_id=link.numeric_chat_id,
+                                filename=current_name, bytes_current=aggregate_bytes,
+                                bytes_total=total_bytes, bytes_per_sec=speed,
+                                done_count=len(candidates), total_count=grouped_count,
                             )
                 except LinkBotError:
                     pass
@@ -859,7 +966,7 @@ def run() -> None:
     config = Config.from_env()
     bot = TelegramBotApi(config.bot_token)
     tgdl = TgdlApi(config.dashboard_url, config.dashboard_password)
-    transfer = LinkTransfer(config, tgdl)
+    transfer = LinkTransfer(config, tgdl, BusinessJsonlLogger())
     offset = 0
     pending: queue.Queue[tuple[str, str]] = queue.Queue()
     state_lock = threading.Lock()

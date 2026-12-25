@@ -1,11 +1,52 @@
 import io
+import json
+import tempfile
+from pathlib import Path
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
-from link_bot import BOT_COMMANDS, Config, JsonHttp, LinkBotError, LinkTransfer, LocalServiceUnavailable, NetworkError, ProgressReporter, TelegramApiError, TelegramBotApi, TgdlApi, handle_command, parse_message_link
+from link_bot import BOT_COMMANDS, BusinessJsonlLogger, Config, JsonHttp, LinkBotError, LinkTransfer, LocalServiceUnavailable, NetworkError, ProgressReporter, TelegramApiError, TelegramBotApi, TgdlApi, handle_command, parse_message_link
 import urllib.error
+
+
+class BusinessJsonlLoggerTests(unittest.TestCase):
+    def test_default_path_is_user_library_path(self):
+        logger = BusinessJsonlLogger()
+        self.assertEqual(str(logger.path), str(Path.home() / "Library/Application Support/BotnickTGDL/logs/botnick.jsonl"))
+
+    def test_complete_fields_and_redaction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "botnick.jsonl"
+            logger = BusinessJsonlLogger(path, max_bytes=10000)
+            logger.emit(task_id="task-1", phase="download", status="progress", album_id="g1",
+                        filename="/private/phone/13800138000\nsecret.mp4", bytes_current=4,
+                        bytes_total=8, bytes_per_sec=2, done_count=0, total_count=1,
+                        error="bot123:SECRET 13800138000 code 123456 https://x.test/?token=SECRET very long body")
+            row = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(set(row), {"ts", "task_id", "album_id", "phase", "filename", "bytes_current", "bytes_total", "bytes_per_sec", "done_count", "total_count", "status", "error"})
+            self.assertNotIn("SECRET", path.read_text(encoding="utf-8"))
+            self.assertNotIn("13800138000", path.read_text(encoding="utf-8"))
+            self.assertNotIn("123456", path.read_text(encoding="utf-8"))
+            self.assertNotIn("/private/phone", row["filename"])
+
+    def test_download_upload_final_events_and_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "botnick.jsonl"
+            logger = BusinessJsonlLogger(path, max_bytes=1024, backups=3)
+            logger.emit(task_id="t", phase="download", status="progress", bytes_current=1, bytes_total=2)
+            time.sleep(1.01)
+            logger.emit(task_id="t", phase="upload", status="progress", done_count=1, total_count=1)
+            logger.emit(task_id="t", phase="final", status="ok", done_count=1, total_count=1)
+            for index in range(20):
+                logger.emit(task_id="x" + str(index), phase="final", status="failed", error="failure")
+            self.assertTrue(path.exists())
+            self.assertTrue((Path(directory) / "botnick.jsonl.1").exists())
+
+    def test_write_failure_is_swallowed(self):
+        logger = BusinessJsonlLogger(Path("/dev/null/impossible.jsonl"))
+        logger.emit(task_id="t", phase="final", status="failed", error="x")
 
 
 class FakeTgdl:

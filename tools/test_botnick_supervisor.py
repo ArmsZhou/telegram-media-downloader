@@ -48,4 +48,30 @@ class SupervisorTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as td:
    e=self.env(td); self.cli('start',env=e); sp=json.loads((Path(td)/'supervisor.pid').read_text())['pid']; os.kill(sp,signal.SIGKILL); time.sleep(.3); e['BOTNICK_TGDL_HEALTH_URL']='http://127.0.0.1:1/health'; h=self.cli('health',env=e); self.assertNotEqual(h.returncode,0); self.assertIn('supervisor',h.stdout); self.cli('stop',env=e)
 
+
+ def test_sigkill_records_signal_and_restarts(self):
+  with tempfile.TemporaryDirectory() as td:
+   e=self.env(td,tg=f'{sys.executable} -c "import os,signal;os.kill(os.getpid(),signal.SIGKILL)"'); self.assertEqual(self.cli('start',env=e).returncode,0); self.assertTrue(self.wait(lambda:json.loads((Path(td)/'state.json').read_text())['children']['tgdl-server'].get('last_exit',{}).get('returncode')==-9)); c=json.loads((Path(td)/'state.json').read_text())['children']['tgdl-server']; self.assertEqual(c['last_exit']['signal'],9); self.assertGreaterEqual(c['restarts'],1); self.cli('stop',env=e)
+
+ def test_stable_runtime_resets_backoff(self):
+  with tempfile.TemporaryDirectory() as td:
+   e=self.env(td,tg=f'{sys.executable} -c "import time;time.sleep(.3);raise SystemExit(7)"'); e.update(BOTNICK_STABLE_SECONDS='.2',BOTNICK_BACKOFF='0.2,1'); self.assertEqual(self.cli('start',env=e).returncode,0); self.assertTrue(self.wait(lambda:json.loads((Path(td)/'state.json').read_text())['children']['tgdl-server'].get('backoff_seconds')==.2,3)); c=json.loads((Path(td)/'state.json').read_text())['children']['tgdl-server']; self.assertEqual(c['consecutive_failures'],0); self.cli('stop',env=e)
+
+ def test_linkbot_missing_makes_health_fail(self):
+  with tempfile.TemporaryDirectory() as td:
+   e=self.env(td,lb=f'{sys.executable} -c "raise SystemExit(2)"'); e['BOTNICK_BACKOFF']='10'; e['BOTNICK_TGDL_HEALTH_URL']='http://127.0.0.1:1/health'; self.cli('start',env=e); time.sleep(.4); h=self.cli('health',env=e); self.assertNotEqual(h.returncode,0); self.assertIn('linkbot',h.stdout); self.cli('stop',env=e)
+
+ def test_sigkill_supervisor_stop_fallback_updates_state(self):
+  with tempfile.TemporaryDirectory() as td:
+   e=self.env(td); self.cli('start',env=e); self.assertTrue(self.wait(lambda:(Path(td)/'supervisor.pid').exists())); sp=json.loads((Path(td)/'supervisor.pid').read_text())['pid']; os.kill(sp,signal.SIGKILL); time.sleep(.2); self.cli('stop',env=e); st=json.loads((Path(td)/'state.json').read_text()); self.assertTrue(all(not c['running'] and c['expected'] for c in st['children'].values())); self.assertFalse(any((Path(td)/x).exists() for x in ('supervisor.pid','tgdl-server.pid','linkbot.pid')))
+
+ def test_concurrent_starts_one_wins(self):
+  with tempfile.TemporaryDirectory() as td:
+   e=self.env(td); ps=[subprocess.Popen([sys.executable,str(SCRIPT),'start'],env=e,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for _ in range(2)]; rs=[p.wait() for p in ps]; self.assertEqual(rs.count(0),1); self.assertEqual(rs.count(1),1); self.cli('stop',env=e)
+
+
+ def test_all_logs_rotate_without_source_files(self):
+  with tempfile.TemporaryDirectory() as td:
+   before=set(x.name for x in Path(SCRIPT.parent).iterdir()); spam='import sys,time;sys.stdout.write("x"*200000);sys.stdout.flush();time.sleep(1)'; e=self.env(td,tg=f'{sys.executable} -c "{spam}"',lb=f'{sys.executable} -c "{spam}"'); e['BOTNICK_LOG_LIMIT']='1000'; self.cli('start',env=e); self.assertTrue(self.wait(lambda:all((Path(td)/'logs'/f'{n}.log.1').exists() for n in ('tgdl-server','linkbot')),3)); self.cli('stop',env=e); after=set(x.name for x in Path(SCRIPT.parent).iterdir()); self.assertEqual(before,after)
+
 if __name__=='__main__': unittest.main()

@@ -5,7 +5,7 @@ from pathlib import Path
 NAME='botnick'; CHILD_NAMES=('tgdl-server','linkbot'); DEFAULT_ROOT=Path.home()/'Library'/'Application Support'/'BotnickTGDL'; LOG_LIMIT=int(os.environ.get('BOTNICK_LOG_LIMIT','5242880'))
 def root(): return Path(os.environ.get('BOTNICK_DATA_DIR',str(DEFAULT_ROOT))).expanduser()
 def paths():
- r=root(); return {'root':r,'logs':r/'logs','state':r/'state.json','supervisor_pid':r/'supervisor.pid','lock':r/'supervisor.lock','pids':{n:r/(n+'.pid') for n in CHILD_NAMES},'supervisor_log':r/'logs'/'supervisor.log','logs_by':{n:r/'logs'/(n+'.log') for n in CHILD_NAMES}}
+ r=root(); return {'root':r,'logs':r/'logs','state':r/'state.json','supervisor_pid':r/'supervisor.pid','lock':r/'supervisor.lock','start_lock':r/'start.lock','pids':{n:r/(n+'.pid') for n in CHILD_NAMES},'supervisor_log':r/'logs'/'supervisor.log','logs_by':{n:r/'logs'/(n+'.log') for n in CHILD_NAMES}}
 def now(): return time.time()
 def atomic_json(path,obj):
  path.parent.mkdir(parents=True,exist_ok=True); t=path.with_suffix(path.suffix+'.tmp'); t.write_text(json.dumps(obj,indent=2,sort_keys=True)); t.replace(path)
@@ -102,19 +102,21 @@ def acquire_lock(p):
 def main(argv=None):
  ap=argparse.ArgumentParser(); sub=ap.add_subparsers(dest='cmd',required=True); st=sub.add_parser('start'); st.add_argument('--foreground',action='store_true'); sub.add_parser('stop'); sub.add_parser('restart'); q=sub.add_parser('status'); q.add_argument('--json',action='store_true'); sub.add_parser('health'); sub.add_parser('logs'); mg=sub.add_parser('migrate'); mg.add_argument('--dry-run',action='store_true'); a=ap.parse_args(argv); p=paths()
  if a.cmd=='start':
-  lock=acquire_lock(p)
+  lock=acquire_lock(p if os.environ.get('BOTNICK_DETACHED_CHILD') else {'root':p['root'],'lock':p['start_lock']})
   if not lock: print('already running or start in progress',file=sys.stderr); return 1
   old=read_state(p).get('supervisor',{}).get('pid')
   if old and pid_alive(old): print(f'already running (pid {old})',file=sys.stderr); lock.close(); return 1
   if a.foreground:
+   lock.close(); lock=acquire_lock(p)
+   if not lock: print('already running or start in progress',file=sys.stderr); return 1
    try:return Supervisor(True).run()
    finally: lock.close()
-  proc=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'start','--foreground'],start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); lock.close(); lock=None; deadline=now()+float(os.environ.get('BOTNICK_START_TIMEOUT','3'))
+  ce=os.environ.copy(); ce['BOTNICK_DETACHED_CHILD']='1'; proc=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'start','--foreground'],env=ce,start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); deadline=now()+float(os.environ.get('BOTNICK_START_TIMEOUT','3'))
   while now()<deadline:
-   if proc.poll() is not None: print(f'start failed, see {p["supervisor_log"]}',file=sys.stderr); return 1
-   if pid_alive(read_state(p).get('supervisor',{}).get('pid')): print('started'); return 0
+   if proc.poll() is not None: print(f'start failed, see {p["supervisor_log"]}',file=sys.stderr); lock.close(); return 1
+   if pid_alive(read_state(p).get('supervisor',{}).get('pid')): print('started'); lock.close(); return 0
    time.sleep(.05)
-  print(f'start timed out, see {p["supervisor_log"]}',file=sys.stderr); return 1
+  print(f'start timed out, see {p["supervisor_log"]}',file=sys.stderr); lock.close(); return 1
  if a.cmd=='stop':
   d=snapshot(); pid=d['supervisor'].get('pid')
   if pid and pid_alive(pid):
@@ -150,12 +152,14 @@ def main(argv=None):
   for fp in [p['supervisor_log'],*p['logs_by'].values()]: print(f'== {fp} =='); print(''.join(fp.read_text(errors='replace').splitlines(True)[-50:]),end='') if fp.exists() else None
   return 0
  if a.cmd=='health':
-  d=snapshot(); url=os.environ.get('BOTNICK_TGDL_HEALTH_URL','http://127.0.0.1:'+os.environ.get('BOTNICK_TGDL_PORT','37591')+'/health'); ok=bool(d['supervisor'].get('running'))
-  if not ok: print('supervisor is not running')
+  d=snapshot(); supervisor_ok=bool(d['supervisor'].get('running')); tgdl_ok=False; linkbot_ok=bool(d['children']['linkbot'].get('running')); url=os.environ.get('BOTNICK_TGDL_HEALTH_URL','http://127.0.0.1:'+os.environ.get('BOTNICK_TGDL_PORT','37591')+'/health')
+  print('supervisor: '+('ok' if supervisor_ok else 'not running'))
   try:
-   with urllib.request.urlopen(url,timeout=.8) as r:ok=200<=r.status<300
-  except Exception as e: print('tgdl-server health failed:',e); ok=False
-  if not d['children']['linkbot'].get('running'):print('linkbot is not running'); ok=False
+   with urllib.request.urlopen(url,timeout=.8) as r: tgdl_ok=200<=r.status<300
+   print('tgdl-server: '+('ok' if tgdl_ok else 'HTTP failure'))
+  except Exception as e: print('tgdl-server: failed '+str(e))
+  print('linkbot: '+('ok' if linkbot_ok else 'not running'))
+  ok=supervisor_ok and tgdl_ok and linkbot_ok
   print('healthy' if ok else 'unhealthy'); return 0 if ok else 1
  if a.cmd=='migrate':
   base=Path(os.environ.get('BOTNICK_LAUNCHD_DIR',str(Path.home()/'Library/LaunchAgents'))).expanduser(); jobs=[base/'com.arms.botnick.tgdl-server.plist',base/'com.arms.botnick.linkbot.plist'];

@@ -110,6 +110,50 @@ class LinkBotTests(unittest.TestCase):
             finals = [row for row in rows if row["phase"] == "final"]
             self.assertEqual(len(finals), 1)
             self.assertEqual((finals[0]["done_count"], finals[0]["total_count"]), (1, 1))
+            upload = [row for row in rows if row["phase"] == "upload"]
+            self.assertTrue(upload)
+            self.assertEqual((upload[-1]["done_count"], upload[-1]["total_count"]), (1, 1))
+
+    def test_process_album_logs_upload_fields_and_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            rows = [{"id": 9, "group_id": "-100123", "message_id": 43, "name": "a.mp4"},
+                    {"id": 10, "group_id": "-100123", "message_id": 44, "name": "b.mp4"}]
+            logger = BusinessJsonlLogger(path)
+            transfer = LinkTransfer(Config("token", 1, "password", target_id="-100999", poll_seconds=0), FakeTgdl(2, rows), logger)
+            transfer.process("https://t.me/channel/44")
+            events = [json.loads(line) for line in path.read_text().splitlines()]
+            upload = [row for row in events if row["phase"] == "upload" and row["status"] == "progress"]
+            self.assertTrue(upload)
+            row = upload[-1]
+            for field in ("bytes_current", "bytes_total", "bytes_per_sec", "filename"):
+                self.assertIsNotNone(row[field])
+            self.assertEqual((row["done_count"], row["total_count"]), (2, 2))
+            self.assertEqual(row["album_id"], "-100123")
+            finals = [row for row in events if row["phase"] == "final"]
+            self.assertEqual(len(finals), 1)
+            self.assertEqual((finals[0]["status"], finals[0]["done_count"], finals[0]["total_count"]), ("ok", 2, 2))
+            self.assertEqual(len({row["task_id"] for row in finals}), 1)
+
+    def test_process_album_failure_logs_one_redacted_final_with_partial_count(self):
+        class FailingAlbum(FakeTgdl):
+            def forward_group(self, *args, **kwargs):
+                callback = kwargs.get("on_progress_state") or args[-1]
+                callback({"filename": "secret.mp4", "bytes_current": 1, "bytes_total": 2,
+                          "bytes_per_sec": 1, "done_count": 1, "total_count": 2})
+                return {"success": False}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            rows = [{"id": 9, "group_id": "-100123", "message_id": 43}, {"id": 10, "group_id": "-100123", "message_id": 44}]
+            transfer = LinkTransfer(Config("token", 1, "password", target_id="-100999", poll_seconds=0), FailingAlbum(2, rows), BusinessJsonlLogger(path))
+            with self.assertRaises(LinkBotError):
+                transfer.process("https://t.me/channel/44")
+            finals = [json.loads(line) for line in path.read_text().splitlines() if json.loads(line)["phase"] == "final"]
+            self.assertEqual(len(finals), 1)
+            self.assertEqual(finals[0]["status"], "failed")
+            self.assertEqual((finals[0]["done_count"], finals[0]["total_count"]), (1, 2))
+            self.assertNotIn("123456", finals[0]["error"] or "")
+            self.assertFalse(any(row["status"] == "ok" for row in finals))
 
     def test_bot_progress_message_uses_send_and_edit(self):
         api = TelegramBotApi("test-token")
@@ -438,6 +482,23 @@ class LinkBotTests(unittest.TestCase):
         self.assertTrue(states)
         self.assertEqual(states[0]["filename"], "clip.mp4")
         self.assertEqual(states[0]["bytes_current"], 50)
+
+    def test_upload_state_callback_exception_does_not_abort_upload(self):
+        api = TgdlApi.__new__(TgdlApi)
+        api.ensure_login = lambda: None
+        release_submit = threading.Event()
+        def request(method, path, payload=None, timeout=30):
+            if method == "POST":
+                release_submit.wait(1)
+                return {"success": True, "count": 1}
+            release_submit.set()
+            return {"current": 1, "uploaded": 50, "bytes": 100, "totalBytes": 100, "stage": "uploading"}
+        api.request = request
+        def broken(_state):
+            raise TypeError("callback failure")
+        with patch("link_bot.time.sleep", return_value=None):
+            result = api.forward_group([9], "-100999", 2, file_names=["clip.mp4"], on_progress_state=broken)
+        self.assertTrue(result["success"])
 
     def test_upload_budget_is_not_capped_at_thirty_minutes(self):
         fake = FakeTgdl(grouped_count=2, rows=[

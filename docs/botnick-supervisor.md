@@ -1,30 +1,25 @@
 # Botnick supervisor
 
-`tools/botnickctl.py` is the single local control entry point. It supervises two independent children, `tgdl-server` and `linkbot`, so either child can restart without merging their processes. The supervisor does not use launchd APIs and does not alter existing plist files.
+`tools/botnickctl.py` supervises `tgdl-server` and `linkbot` without changing launchd or the existing runtime data. Commands use `BOTNICK_DATA_DIR` (default `~/Library/Application Support/BotnickTGDL`). Child commands can be injected with `BOTNICK_TGDL_CMD` and `BOTNICK_LINKBOT_CMD`.
 
-## Commands
+## Lifecycle
 
-```sh
-python3 tools/botnickctl.py start              # detached supervisor
-python3 tools/botnickctl.py start --foreground # run in this terminal
-python3 tools/botnickctl.py status [--json]
-python3 tools/botnickctl.py health
-python3 tools/botnickctl.py logs
-python3 tools/botnickctl.py stop
-python3 tools/botnickctl.py restart
-python3 tools/botnickctl.py migrate --dry-run
-```
+`start` takes an exclusive `supervisor.lock` and rejects duplicate or concurrent starts. Detached start waits until the supervisor PID is written and alive, and reports the supervisor log when startup fails. `start --foreground` handles SIGTERM, SIGINT, and SIGHUP, terminates both children, records `expected: true`, `last_exit`, and `stopped_at`, then removes PID files. `stop` waits for graceful shutdown and escalates to SIGKILL. If the supervisor itself was killed, stop reads child PID files and state, terminates remaining children, and removes those files.
 
-`BOTNICK_DATA_DIR` selects the runtime root. Defaults to `~/Library/Application Support/BotnickTGDL`. `BOTNICK_TGDL_CMD` and `BOTNICK_LINKBOT_CMD` override child command lines for upgrades and tests. `BOTNICK_TGDL_HEALTH_URL` overrides the short-timeout HTTP health URL. The default URL is `http://127.0.0.1:37591/health`. Child environment keeps `TGDL_DATA_DIR` under the runtime root and uses `BOTNICK_TGDL_PORT` when supplied.
+Children restart after crashes with `BOTNICK_BACKOFF` values (default `1,2,5,10,20,40,60` seconds). Set `BOTNICK_STOP_TIMEOUT` for tests. Spawn failures such as `FileNotFoundError` and `PermissionError` are captured in `state.json` as `last_failure`, logged, and retried. A stable child has no pending backoff.
 
-Runtime files are `supervisor.pid`, `tgdl-server.pid`, `linkbot.pid`, and `state.json`. Logs are exclusively under `<data-root>/logs/` as `supervisor.log`, `tgdl-server.log`, and `linkbot.log`. Files are capped by rotating once at 5 MiB to `.1`. State records child PIDs, start times, uptime, restart count, recent exits, return code or signal, runtime, and expected-stop marker.
+## Files and logs
 
-Foreground mode handles Ctrl-C, SIGTERM, and SIGHUP, sends SIGTERM to each child, then SIGKILL after ten seconds. Detached mode can be stopped or restarted through the same CLI. A duplicate start exits with an already-running message.
+Supervisor files are `supervisor.pid`, `supervisor.lock`, `state.json`, `tgdl-server.pid`, and `linkbot.pid` under the selected data root. Logs are only `logs/supervisor.log`, `logs/tgdl-server.log`, and `logs/linkbot.log`. All three rotate once to `.1` at 5 MiB by default. Set `BOTNICK_LOG_LIMIT` to inject a smaller limit. Child output is copied by dedicated threads, with rotation performed while writing.
+
+`health` probes `BOTNICK_TGDL_HEALTH_URL`, defaulting to `http://127.0.0.1:37591/health` (the port in the existing tgdl launch configuration), and requires the linkbot process to be alive. HTTP 2xx and a live linkbot return exit code 0.
+
+The supervisor coexists with existing `Start.command`, `Stop.command`, `control`, `server.pid`, binaries, backups, `data/`, and `logs/botnick.jsonl`; it does not read or rewrite their contents.
 
 ## Migration and rollback
 
-First inspect the printed commands with `migrate --dry-run`. During a maintenance window, stop the two existing jobs with `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.arms.botnick.tgdl-server.plist` and the corresponding `com.arms.botnick.linkbot.plist`, then run `tools/botnickctl.py start`. Keep both plist files unchanged for rollback. Roll back by stopping the supervisor and running `launchctl bootstrap gui/$(id -u) <plist>` for each file. These commands are intentionally only documented and printed, never executed by this tool.
+`migrate --dry-run` never invokes `launchctl`. `BOTNICK_LAUNCHD_DIR` can point to a staging directory. The command prints the actual paths for `com.arms.botnick.tgdl-server.plist` and `com.arms.botnick.linkbot.plist`, bootout commands, and reports missing files. Inspect both files and hashes before and after. During migration, run the printed bootout commands, start the supervisor, then verify `status --json`, `health`, and `logs`. Confirm both launchd jobs have been booted out. Roll back with `stop` followed by `launchctl bootstrap gui/$(id -u) <existing plist>` for each job. Plists are never modified by this tool.
 
 ## Troubleshooting
 
-Use `status --json` and `state.json` for restart and exit details. Read `logs/supervisor.log` for lifecycle decisions, and the two child logs for service errors. A failed health check identifies the HTTP probe or missing linkbot process. Port conflicts and child subprocesses spawned outside the direct child process group remain operator responsibilities.
+Use `status --json` for PIDs, restart counts, return codes, signals, expected-stop markers, and spawn failures. A supervisor SIGKILL can leave a short window before the fallback stop kills children. Port conflicts and processes spawned by children outside their direct session remain operator concerns.

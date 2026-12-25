@@ -44,9 +44,15 @@ class SupervisorTests(unittest.TestCase):
    e=self.env(td); p=subprocess.Popen([sys.executable,str(SCRIPT),'start','--foreground'],env=e); self.assertTrue(self.wait(lambda:(Path(td)/'supervisor.pid').exists())); os.kill(p.pid,signal.SIGTERM); self.assertEqual(p.wait(),0); st=json.loads((Path(td)/'state.json').read_text());
    for c in st['children'].values(): self.assertIsNotNone(c['last_exit']['returncode']); self.assertTrue(c['last_exit']['expected'])
 
- def test_health_requires_supervisor(self):
-  with tempfile.TemporaryDirectory() as td:
-   e=self.env(td); self.cli('start',env=e); sp=json.loads((Path(td)/'supervisor.pid').read_text())['pid']; os.kill(sp,signal.SIGKILL); time.sleep(.3); e['BOTNICK_TGDL_HEALTH_URL']='http://127.0.0.1:1/health'; h=self.cli('health',env=e); self.assertNotEqual(h.returncode,0); self.assertIn('supervisor',h.stdout); self.cli('stop',env=e)
+ def test_health_supervisor_isolation_with_http_200(self):
+  class H(http.server.BaseHTTPRequestHandler):
+   def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'ok')
+   def log_message(self,*a): pass
+  srv=http.server.ThreadingHTTPServer(('127.0.0.1',0),H); threading.Thread(target=srv.serve_forever,daemon=True).start()
+  try:
+   with tempfile.TemporaryDirectory() as td:
+    e=self.env(td); e['BOTNICK_TGDL_HEALTH_URL']='http://127.0.0.1:%d/health'%srv.server_port; self.assertEqual(self.cli('start',env=e).returncode,0); sp=json.loads((Path(td)/'supervisor.pid').read_text())['pid']; os.kill(sp,signal.SIGKILL); time.sleep(.4); h=self.cli('health',env=e); self.assertNotEqual(h.returncode,0); self.assertIn('supervisor: not running',h.stdout); self.assertIn('tgdl-server: ok',h.stdout); self.assertIn('linkbot: ok',h.stdout); self.cli('stop',env=e)
+  finally: srv.shutdown()
 
 
  def test_sigkill_records_signal_and_restarts(self):
@@ -73,5 +79,14 @@ class SupervisorTests(unittest.TestCase):
  def test_all_logs_rotate_without_source_files(self):
   with tempfile.TemporaryDirectory() as td:
    before=set(x.name for x in Path(SCRIPT.parent).iterdir()); spam='import sys,time;sys.stdout.write("x"*200000);sys.stdout.flush();time.sleep(1)'; e=self.env(td,tg=f'{sys.executable} -c "{spam}"',lb=f'{sys.executable} -c "{spam}"'); e['BOTNICK_LOG_LIMIT']='1000'; self.cli('start',env=e); self.assertTrue(self.wait(lambda:all((Path(td)/'logs'/f'{n}.log.1').exists() for n in ('tgdl-server','linkbot')),3)); self.cli('stop',env=e); after=set(x.name for x in Path(SCRIPT.parent).iterdir()); self.assertEqual(before,after)
+
+
+ def test_migrate_dry_run_is_zero_side_effect(self):
+  import hashlib
+  with tempfile.TemporaryDirectory() as td:
+   ld=Path(td)/'launchagents'; ld.mkdir(); jobs=[ld/'com.arms.botnick.tgdl-server.plist',ld/'com.arms.botnick.linkbot.plist']
+   for j in jobs: j.write_text(j.name)
+   hashes={j:hashlib.sha256(j.read_bytes()).hexdigest() for j in jobs}; fake=Path(td)/'bin'; fake.mkdir(); marker=Path(td)/'launchctl.called'; (fake/'launchctl').write_text('#!/bin/sh\ntouch \"$MARKER\"\n'); (fake/'launchctl').chmod(0o755)
+   e=self.env(td); e.update(BOTNICK_LAUNCHD_DIR=str(ld),PATH=str(fake)+os.pathsep+e['PATH'],MARKER=str(marker),BOTNICK_TGDL_HEALTH_URL='http://127.0.0.1:1/health'); self.assertEqual(self.cli('start',env=e).returncode,0); self.cli('status',env=e); self.cli('health',env=e); self.cli('stop',env=e); m=self.cli('migrate','--dry-run',env=e); self.assertEqual(m.returncode,0); self.assertFalse(marker.exists()); self.assertIn('bootout',m.stdout); [self.assertIn(j.name,m.stdout) for j in jobs]; self.assertEqual(hashes,{j:hashlib.sha256(j.read_bytes()).hexdigest() for j in jobs}); jobs[1].unlink(); missing=self.cli('migrate','--dry-run',env=e); self.assertNotEqual(missing.returncode,0); self.assertIn('missing',missing.stdout)
 
 if __name__=='__main__': unittest.main()

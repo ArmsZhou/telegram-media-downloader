@@ -579,13 +579,7 @@ class LinkTransfer:
             def state_callback(state: dict[str, Any]) -> None:
                 self._completed_count = max(self._completed_count, min(int(state.get("done_count") or 0), len(rows)))
                 self._emit("upload", "progress", album_id=self._album_identifier or self._album_id(rows), **state)
-            try:
-                result = self.tgdl.forward_group(ids, self.config.target_id, upload_timeout, status_callback, file_names, state_callback)
-            except TypeError as exc:
-                # Keep compatibility with older test doubles and API adapters.
-                if "positional" not in str(exc) and "argument" not in str(exc):
-                    raise
-                result = self.tgdl.forward_group(ids, self.config.target_id, upload_timeout, status_callback, file_names)
+            result = self.tgdl.forward_group(ids, self.config.target_id, upload_timeout, status_callback, file_names, state_callback)
             if result.get("success") is not True or int(result.get("count") or 0) != len(rows):
                 raise LinkBotError("整组转存未完成。")
             self._completed_count = len(rows)
@@ -805,6 +799,8 @@ class LinkTransfer:
                         reason = state.get("reason") or item.get("reason") or "未知原因"
                         settled[message_id] = f"failed:{reason}"
             if len(settled) == len(wanted):
+                self._completed_count = len(settled)
+                self._emit("upload", "progress", album_id=None, done_count=len(settled), total_count=len(wanted))
                 failures = [value for value in settled.values() if value.startswith("failed:")]
                 if failures:
                     raise LinkBotError(f"整组转存部分失败：{len(failures)}/{len(wanted)}。{failures[0][8:]}")
@@ -817,6 +813,8 @@ class LinkTransfer:
                 self._report(progress, f"正在转存 {len(settled)}/{len(wanted)} 个媒体，后台仍在上传。")
             else:
                 self._report(progress, f"正在转存 {len(settled)}/{len(wanted)} 个媒体。")
+            self._completed_count = len(settled)
+            self._emit("upload", "progress", album_id=None, done_count=len(settled), total_count=len(wanted))
             if time.monotonic() - last_progress >= UPLOAD_INACTIVITY_TIMEOUT:
                 raise LinkBotError(f"转存连续 2 分钟没有进展，已确认 {len(settled)}/{len(wanted)} 个媒体。")
             time.sleep(self.config.poll_seconds)

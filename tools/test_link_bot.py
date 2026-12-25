@@ -79,8 +79,12 @@ class FakeTgdl:
         self.forwarded.append((list(download_ids), destination))
         return {"success": True, "queued": len(download_ids)}
 
-    def forward_group(self, download_ids, destination, timeout, progress=None, file_names=None):
+    def forward_group(self, download_ids, destination, timeout, progress=None, file_names=None, on_progress_state=None):
         self.albums.append((list(download_ids), destination, timeout))
+        if on_progress_state is not None:
+            on_progress_state({"filename": (file_names or [None])[0], "bytes_current": 10,
+                               "bytes_total": 10, "bytes_per_sec": 10,
+                               "done_count": len(download_ids), "total_count": len(download_ids)})
         return {"success": True, "count": len(download_ids), "method": "upload_album"}
 
     def forward_queue(self):
@@ -94,6 +98,19 @@ class FakeTgdl:
 
 
 class LinkBotTests(unittest.TestCase):
+    def test_process_single_emits_upload_progress_and_final(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            logger = BusinessJsonlLogger(path)
+            transfer = LinkTransfer(Config("token", 1, "password", target_id="-100999", poll_seconds=0), FakeTgdl(), logger)
+            transfer.process("https://t.me/channel/44")
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertTrue(any(row["phase"] == "download" for row in rows))
+            self.assertTrue(any(row["phase"] == "upload" for row in rows))
+            finals = [row for row in rows if row["phase"] == "final"]
+            self.assertEqual(len(finals), 1)
+            self.assertEqual((finals[0]["done_count"], finals[0]["total_count"]), (1, 1))
+
     def test_bot_progress_message_uses_send_and_edit(self):
         api = TelegramBotApi("test-token")
         calls = []

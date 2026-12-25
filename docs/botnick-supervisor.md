@@ -23,3 +23,7 @@ The supervisor coexists with existing `Start.command`, `Stop.command`, `control`
 ## Troubleshooting
 
 Use `status --json` for PIDs, restart counts, return codes, signals, expected-stop markers, and spawn failures. A supervisor SIGKILL can leave a short window before the fallback stop kills children. Port conflicts and processes spawned by children outside their direct session remain operator concerns.
+
+Shutdown state records the actual child return code and terminating signal after the process exits, while retaining `expected: true` and `stopped_at`. A child that runs for at least `BOTNICK_STABLE_SECONDS` (default 60 seconds) resets its consecutive failure count and uses the first backoff interval on a later crash. The stop fallback updates `state.json` for every child after killing orphaned processes. Health requires a live supervisor in addition to a responsive tgdl endpoint and linkbot process.
+
+The test suite covers foreground cleanup and exit status, crash and restart diagnostics, health failures, log rotation, migration dry-run immutability, and concurrent lifecycle operations. Migration verification should record plist hashes before and after, confirm both launchd jobs were booted out, run `status --json`, `health`, and `logs`, and roll back with `stop` followed by `launchctl bootstrap` using the unchanged plist files.

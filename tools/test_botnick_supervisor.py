@@ -38,4 +38,14 @@ class SupervisorTests(unittest.TestCase):
    ld=Path(td)/'ld'; ld.mkdir();
    for n in ('tgdl-server','linkbot'): (ld/f'com.arms.botnick.{n}.plist').write_text(n)
    e=self.env(td); e.update(BOTNICK_LOG_LIMIT='100',BOTNICK_LAUNCHD_DIR=str(ld)); self.cli('start',env=e); self.assertTrue(self.wait(lambda:(Path(td)/'logs'/'supervisor.log').exists() or (Path(td)/'logs'/'supervisor.log.1').exists())); self.cli('stop',env=e); m=self.cli('migrate','--dry-run',env=e); self.assertEqual(m.returncode,0); self.assertIn('com.arms.botnick.tgdl-server.plist',m.stdout); self.assertEqual((ld/'com.arms.botnick.linkbot.plist').read_text(),'linkbot')
+
+ def test_foreground_stop_has_real_exit_status(self):
+  with tempfile.TemporaryDirectory() as td:
+   e=self.env(td); p=subprocess.Popen([sys.executable,str(SCRIPT),'start','--foreground'],env=e); self.assertTrue(self.wait(lambda:(Path(td)/'supervisor.pid').exists())); os.kill(p.pid,signal.SIGTERM); self.assertEqual(p.wait(),0); st=json.loads((Path(td)/'state.json').read_text());
+   for c in st['children'].values(): self.assertIsNotNone(c['last_exit']['returncode']); self.assertTrue(c['last_exit']['expected'])
+
+ def test_health_requires_supervisor(self):
+  with tempfile.TemporaryDirectory() as td:
+   e=self.env(td); self.cli('start',env=e); sp=json.loads((Path(td)/'supervisor.pid').read_text())['pid']; os.kill(sp,signal.SIGKILL); time.sleep(.3); e['BOTNICK_TGDL_HEALTH_URL']='http://127.0.0.1:1/health'; h=self.cli('health',env=e); self.assertNotEqual(h.returncode,0); self.assertIn('supervisor',h.stdout); self.cli('stop',env=e)
+
 if __name__=='__main__': unittest.main()

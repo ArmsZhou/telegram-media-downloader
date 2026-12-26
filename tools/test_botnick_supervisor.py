@@ -71,6 +71,12 @@ class SupervisorTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as td:
    e=self.env(td); self.cli('start',env=e); self.assertTrue(self.wait(lambda:(Path(td)/'supervisor.pid').exists())); sp=json.loads((Path(td)/'supervisor.pid').read_text())['pid']; os.kill(sp,signal.SIGKILL); time.sleep(.2); self.cli('stop',env=e); st=json.loads((Path(td)/'state.json').read_text()); self.assertTrue(all(not c['running'] and c['expected'] for c in st['children'].values())); self.assertFalse(any((Path(td)/x).exists() for x in ('supervisor.pid','tgdl-server.pid','linkbot.pid')))
 
+ def test_restart_after_supervisor_sigkill_cleans_stale_children(self):
+  with tempfile.TemporaryDirectory() as td:
+   tg=f'{sys.executable} -c "import time; time.sleep(30)" tgdl-server'; lb=f'{sys.executable} -c "import time; time.sleep(30)" link_bot.py'; e=self.env(td,tg=tg,lb=lb); self.assertEqual(self.cli('start',env=e).returncode,0); self.assertTrue(self.wait(lambda:json.loads((Path(td)/'state.json').read_text())['children']['linkbot'].get('pid'))); old={n:json.loads((Path(td)/'state.json').read_text())['children'][n]['pid'] for n in ('tgdl-server','linkbot')}; sp=json.loads((Path(td)/'supervisor.pid').read_text())['pid']; os.kill(sp,signal.SIGKILL); self.assertTrue(self.wait(lambda:not (Path(td)/'supervisor.pid').exists() or json.loads((Path(td)/'supervisor.pid').read_text())['pid']==sp)); time.sleep(.2); p=subprocess.Popen([sys.executable,str(SCRIPT),'start','--foreground'],env=e); self.assertTrue(self.wait(lambda:json.loads((Path(td)/'supervisor.pid').read_text())['pid']==p.pid)); self.assertTrue(self.wait(lambda:all(not self.pid_alive(old[n]) for n in old))); new={n:json.loads((Path(td)/'state.json').read_text())['children'][n].get('pid') for n in old}; self.assertTrue(all(new[n] and new[n]!=old[n] for n in old)); os.kill(p.pid,signal.SIGTERM); self.assertEqual(p.wait(),0)
+ def pid_alive(self,pid):
+  try: os.kill(int(pid),0); return True
+  except OSError: return False
  def test_concurrent_starts_one_wins(self):
   with tempfile.TemporaryDirectory() as td:
    e=self.env(td); ps=[subprocess.Popen([sys.executable,str(SCRIPT),'start'],env=e,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for _ in range(2)]; rs=[p.wait() for p in ps]; self.assertEqual(rs.count(0),1); self.assertEqual(rs.count(1),1); self.cli('stop',env=e)

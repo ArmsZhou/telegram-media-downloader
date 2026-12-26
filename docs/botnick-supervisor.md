@@ -31,3 +31,21 @@ The test suite covers foreground cleanup and exit status, crash and restart diag
 Health prints separate `supervisor`, `tgdl-server`, and `linkbot` results and returns success only when all three checks pass. Detached start uses a parent-held `start.lock` through readiness, while the foreground supervisor retains `supervisor.lock`, so near-concurrent starts have one winner. State exposes `consecutive_failures` and `backoff_seconds` after crashes, with stable-runtime reset controlled by `BOTNICK_STABLE_SECONDS`.
 
 Tests include SIGKILL restart status, stable backoff reset, missing linkbot health, supervisor-kill stop fallback, concurrent start locking, all-log rotation with source-directory snapshots, migration dry-run hash and fake-launchctl isolation, HTTP-200 supervisor isolation, and graceful-stop exit records. Migration verification compares plist hashes, confirms no fake `launchctl` invocation, checks both bootout commands and service status, then rolls back with `stop` and `launchctl bootstrap` using unchanged plist files.
+
+## launchd resident service
+
+A user LaunchAgent `com.arms.botnick.supervisor` runs `tools/botnickctl.py start --foreground` with `RunAtLoad`, `KeepAlive`, `WorkingDirectory` set to the worktree, and launchd stdout/stderr paths under `~/Library/Application Support/BotnickTGDL/logs/launchd.{stdout,stderr}.log`. The plist stores only non-secret environment (`PATH`, `HOME`, `BOTNICK_DATA_DIR`, locale, Python UTF-8 settings); the link bot still sources `tools/.linkbot.env` from `botnickctl.py`, so no token, password, apiHash, session, or chat ID belongs in the plist. The repository copy is `tools/launchd/com.arms.botnick.supervisor.plist`.
+
+Load, inspect, restart, and stop with launchd (not `botnickctl.py stop`, which would be relaunched by `KeepAlive`):
+
+```sh
+PLIST="$HOME/Library/LaunchAgents/com.arms.botnick.supervisor.plist"
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+launchctl print "gui/$(id -u)/com.arms.botnick.supervisor"
+launchctl kickstart -k "gui/$(id -u)/com.arms.botnick.supervisor"
+launchctl bootout "gui/$(id -u)/com.arms.botnick.supervisor"
+python3 tools/botnickctl.py health
+python3 tools/botnickctl.py status --json
+```
+
+If the supervisor is killed abnormally, launchd starts it again after `ThrottleInterval`. On startup the supervisor terminates any still-running children recorded in `state.json`/PID files whose command matches `tgdl-server` or `link_bot.py` before spawning fresh children, avoiding duplicate pollers and port conflicts after a supervisor SIGKILL. `launchctl bootout` sends SIGTERM so the supervisor stops both children gracefully.

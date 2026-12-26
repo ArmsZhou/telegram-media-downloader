@@ -62,7 +62,7 @@ class Supervisor:
  def delay(self,count):
   vals=[float(x) for x in os.environ.get('BOTNICK_BACKOFF','1,2,5,10,20,40,60').split(',')]; return vals[min(count,len(vals)-1)]
  def run(self):
-  p=self.p; p['root'].mkdir(parents=True,exist_ok=True); p['logs'].mkdir(exist_ok=True); s=read_state(p); s.update({'started_at':now(),'supervisor':{'pid':os.getpid(),'running':True,'started_at':now()}}); atomic_json(p['supervisor_pid'],{'pid':os.getpid(),'started_at':now()}); atomic_json(p['state'],s)
+  p=self.p; p['root'].mkdir(parents=True,exist_ok=True); p['logs'].mkdir(exist_ok=True); s=read_state(p); cleanup_stale_children(p,s); s.update({'started_at':now(),'supervisor':{'pid':os.getpid(),'running':True,'started_at':now()}}); atomic_json(p['supervisor_pid'],{'pid':os.getpid(),'started_at':now()}); atomic_json(p['state'],s)
   for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP): signal.signal(sig,self.handle)
   for n in CHILD_NAMES:self.spawn(n,s)
   atomic_json(p['state'],s)
@@ -99,6 +99,31 @@ def acquire_lock(p):
  p['root'].mkdir(parents=True,exist_ok=True); f=p['lock'].open('a')
  try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); return f
  except OSError: f.close(); return None
+def cmdline(pid):
+ try: return subprocess.check_output(['ps','-p',str(int(pid)),'-o','command='],text=True,stderr=subprocess.DEVNULL,timeout=2).strip()
+ except Exception: return ''
+def cleanup_stale_children(p,s):
+ for n in CHILD_NAMES:
+  c=s.get('children',{}).get(n,{}); pids=set()
+  if c.get('pid'): pids.add(c['pid'])
+  if p['pids'][n].exists():
+   try:
+    v=json.loads(p['pids'][n].read_text()).get('pid')
+    if v: pids.add(v)
+   except Exception: pass
+  marker='link_bot.py' if n=='linkbot' else 'tgdl-server'
+  for pid in pids:
+   if not pid_alive(pid) or marker not in cmdline(pid): continue
+   try: os.kill(int(pid),signal.SIGTERM)
+   except OSError: pass
+   deadline=now()+3
+   while pid_alive(pid) and now()<deadline: time.sleep(.05)
+   if pid_alive(pid):
+    try: os.kill(int(pid),signal.SIGKILL)
+    except OSError: pass
+   log(p['supervisor_log'],f'cleaned stale {n} pid={pid}')
+   c.update({'running':False,'pid':None,'expected':True,'stopped_at':now()})
+   p['pids'][n].unlink(missing_ok=True)
 def main(argv=None):
  ap=argparse.ArgumentParser(); sub=ap.add_subparsers(dest='cmd',required=True); st=sub.add_parser('start'); st.add_argument('--foreground',action='store_true'); sub.add_parser('stop'); sub.add_parser('restart'); q=sub.add_parser('status'); q.add_argument('--json',action='store_true'); sub.add_parser('health'); sub.add_parser('logs'); mg=sub.add_parser('migrate'); mg.add_argument('--dry-run',action='store_true'); a=ap.parse_args(argv); p=paths()
  if a.cmd=='start':

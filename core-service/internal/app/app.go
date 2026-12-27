@@ -26,7 +26,6 @@ import (
 	"github.com/botnick/telegram-media-downloader/core-service/internal/dbread"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/download"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/engine"
-	"github.com/botnick/telegram-media-downloader/core-service/internal/faststart"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/jobs"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/store"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/telegram"
@@ -163,8 +162,6 @@ type App struct {
 	faststartMu          sync.Mutex
 	faststartStatus      map[string]any
 	faststartLastRun     map[string]any
-	faststartAutoSlots   chan struct{}
-	faststartAutoCache   map[string]faststartAutoCacheEntry
 	thumbMu              sync.Mutex
 	thumbMisses          thumbMissCache
 	thumbBuildStatus     map[string]any
@@ -274,7 +271,6 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	if a.downloadsDir == "" {
 		a.downloadsDir = filepath.Join(cfg.DataDir, "downloads")
 	}
-	a.faststartAutoSlots = make(chan struct{}, faststart.Concurrency())
 	a.ctx, a.cancel = context.WithCancel(ctx)
 	a.releaseOwnership = release
 	a.cluster = cluster.Store{Writer: db.Writer, Reader: db.Reader}

@@ -6,10 +6,6 @@ password files, or QR/login data. It checks only executables, file metadata,
 port availability, process names, and the static setup safety check. It does
 not start tgdl-server, link_bot.py, or botnickctl.py and sends no Telegram or
 network requests beyond local port bind checks.
-
-The WebP encoder check reports ffmpeg libwebp / standalone cwebp availability
-as PASS or a non-blocking WARN. Missing encoders never add a failure: the
-server keeps its JPEG fallback for thumbnails and seekbar sprites.
 """
 from __future__ import annotations
 
@@ -37,11 +33,6 @@ SECRET_PATHS = [
     ROOT / "tools" / "linkbot.log",
 ]
 PORTS = [37591, 3000]
-BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
-WEBP_INSTALL_HINT = (
-    "optional install: brew install webp (macOS) or "
-    "sudo apt-get install webp (Debian/Ubuntu)"
-)
 
 failures: list[str] = []
 warnings: list[str] = []
@@ -101,81 +92,6 @@ def check_tools() -> None:
             ok(name, f"{path} ({first})")
         except Exception as exc:  # pragma: no cover - diagnostic path
             fail(name, f"version failed: {exc}")
-
-
-def _is_executable(path: str) -> bool:
-    if not path:
-        return False
-    candidate = Path(path)
-    return candidate.is_file() and os.access(candidate, os.X_OK)
-
-
-def _resolve_binary(name: str, env_var: str) -> str:
-    """Resolve a helper the way the server does, without printing env values."""
-    configured = os.environ.get(env_var, "").strip()
-    if configured:
-        if _is_executable(configured):
-            return configured
-        if env_var == "CWEBP_PATH":
-            # An explicit cwebp override must be usable; the server does not
-            # silently fall back to another cwebp when CWEBP_PATH is invalid.
-            return ""
-    found = shutil.which(name)
-    if found:
-        return found
-    for directory in BIN_DIRS:
-        candidate = os.path.join(directory, name)
-        if _is_executable(candidate):
-            return candidate
-    return ""
-
-
-def _ffmpeg_has_libwebp(ffmpeg: str) -> tuple[bool, str]:
-    try:
-        result = subprocess.run(
-            [ffmpeg, "-hide_banner", "-encoders"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except Exception as exc:  # pragma: no cover - diagnostic path
-        return False, f"could not probe ffmpeg encoders: {exc}"
-    for line in result.stdout.splitlines():
-        fields = line.split()
-        if len(fields) >= 2 and fields[1] == "libwebp":
-            return True, ""
-    return False, ""
-
-
-def check_webp_encoder() -> None:
-    """Report whether thumbnails/seekbar sprites can encode WebP; JPEG is safe fallback."""
-    ffmpeg = _resolve_binary("ffmpeg", "FFMPEG_PATH")
-    cwebp = _resolve_binary("cwebp", "CWEBP_PATH")
-    libwebp = False
-    probe_error = ""
-    if ffmpeg:
-        libwebp, probe_error = _ffmpeg_has_libwebp(ffmpeg)
-
-    if ffmpeg and libwebp:
-        if cwebp:
-            ok("webp encoder", f"ffmpeg includes libwebp ({ffmpeg}); cwebp also available at {cwebp}")
-        else:
-            ok("webp encoder", f"ffmpeg includes libwebp ({ffmpeg})")
-        return
-    if ffmpeg and cwebp:
-        ok("webp encoder", f"cwebp available at {cwebp}; ffmpeg lacks libwebp")
-        return
-
-    if not ffmpeg:
-        detail = "ffmpeg not found; video thumbnails and seekbar sprites will fall back to JPEG"
-        if cwebp:
-            detail += f" (cwebp found at {cwebp}, but ffmpeg is required to decode frames)"
-    elif probe_error:
-        detail = f"{probe_error} and cwebp is not installed; video thumbnails and seekbar sprites will fall back to JPEG"
-    else:
-        detail = "ffmpeg lacks libwebp and cwebp is not installed; video thumbnails and seekbar sprites will fall back to JPEG"
-    warn("webp encoder", f"{detail} ({WEBP_INSTALL_HINT})")
 
 
 def check_permissions_and_templates() -> None:
@@ -257,7 +173,6 @@ def main() -> int:
     print("Credential-free first-setup preflight (no secrets read; no bot started)")
     check_binary()
     check_tools()
-    check_webp_encoder()
     check_permissions_and_templates()
     check_static()
     check_local_state()

@@ -8,7 +8,6 @@ import (
 
 	"github.com/botnick/telegram-media-downloader/core-service/internal/download"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/engine"
-	"github.com/botnick/telegram-media-downloader/core-service/internal/faststart"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/rescue"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/telegram"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/ws"
@@ -131,13 +130,6 @@ func (a *App) ingestTelegramWithForward(ctx context.Context, message *tg.Message
 		}
 		return record, failure
 	}
-	faststartDone := false
-	if attachment.Type == "video" && !record.Skipped && record.Path != "" {
-		faststartDone = true
-		if result := a.autoFaststartVideo(ctx, record.Path, attachment.Type); result.Status == faststart.StatusOptimized && result.SHA256 != "" {
-			record.SHA256 = result.SHA256
-		}
-	}
 	outcome := "downloaded"
 	if record.Skipped {
 		outcome = "duplicate_skipped"
@@ -164,10 +156,10 @@ func (a *App) ingestTelegramWithForward(ctx context.Context, message *tg.Message
 	}
 	if forward {
 		if parallelForward == nil {
-			a.queueForward(forwardJob{groupID: item.GroupID, groupName: groupName, messageID: message.ID, topicID: telegram.MessageTopicID(message), text: message.Message, recordID: record.ID, historyID: attemptID, path: record.Path, facts: attachment.Facts, settings: forwardSettings, accountID: forwardAccountID, faststartChecked: faststartDone})
+			a.queueForward(forwardJob{groupID: item.GroupID, groupName: groupName, messageID: message.ID, topicID: telegram.MessageTopicID(message), text: message.Message, recordID: record.ID, historyID: attemptID, path: record.Path, facts: attachment.Facts, settings: forwardSettings, accountID: forwardAccountID})
 		} else {
 			job := *parallelForward
-			job.recordID, job.path, job.faststartChecked = record.ID, record.Path, faststartDone
+			job.recordID, job.path = record.ID, record.Path
 			go func() {
 				result := <-directResult
 				job.stage, job.destinations = result.job.stage, result.job.destinations

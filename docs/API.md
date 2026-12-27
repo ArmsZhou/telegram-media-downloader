@@ -648,10 +648,10 @@ Long tasks start with a `POST` and report progress through their `…/status` ro
 | `GET` | `/api/maintenance/thumbs/rebuild/status` | Admin | |
 | `POST` | `/api/maintenance/thumbs/rebuild-one/{id}` | Admin | Rebuild one thumbnail. |
 | `GET` | `/api/maintenance/thumbs/hwaccel-probe` | Admin | Accelerators the ffmpeg build was compiled with. The backend used comes from `FFMPEG_HWACCEL` or `advanced.thumbs.hwaccel`. |
-| `GET` | `/api/maintenance/faststart/stats` | Admin | MP4 faststart coverage, ffmpeg availability and last maintenance run. |
-| `GET` | `/api/maintenance/faststart/auto-stats` | Admin | Persisted automatic post-download faststart counters (`total`, `optimized`, `already`, `skipped`, `errored`, last result/error, ffmpeg availability); contains no paths or file names. |
-| `GET` | `/api/maintenance/faststart/status` | Admin | Current maintenance faststart job state and progress. |
-| `POST` | `/api/maintenance/faststart/scan` | Admin | Walk catalogued videos and rewrite MP4-family files whose `moov` is not at the front; failures leave the original untouched. |
+| `GET` | `/api/maintenance/faststart/stats` | Admin | MP4 faststart coverage. |
+| `GET` | `/api/maintenance/faststart/auto-stats` | Admin | |
+| `GET` | `/api/maintenance/faststart/status` | Admin | |
+| `POST` | `/api/maintenance/faststart/scan` | Admin | Move video metadata to the front so playback starts sooner. |
 | `GET` | `/api/maintenance/recovery/list` | Admin | Items needing recovery, including paused chats. |
 | `GET` | `/api/maintenance/recovery/status` | Admin | |
 | `POST` | `/api/maintenance/recovery/{op}` | Admin | `{op}` is `resolve`, `disable`, `ignore`, `unignore`, `reassign` or `delete`. |
@@ -887,7 +887,7 @@ Connect to `ws://<host>:3000/ws` (or `wss://` behind TLS). An upgrade on `/` is 
 | Monitor | `monitor_state`, `monitor_status_push`, `resync_dialogs_progress`/`_done`, `restart_monitor_progress`/`_done` |
 | Chats | `groups_refreshed`, `groups_refresh_info_progress`/`_done`, `groups_refresh_photos_progress`/`_done`, `chat_access_changed`, `chat_access_recheck_progress`/`_done`, `chat_leave_batch_progress`/`_done`, `group_files_deleted`, `group_purged`, `group_purge_progress`/`_done` |
 | History backfill | `history_progress`, `history_done`, `history_error`, `history_cancelled`, `history_cancelling`, `history_deleted`, `history_cleared` |
-| Maintenance | `integrity_swept`, `db_integrity_progress`/`_done`, `db_vacuum_progress`/`_done`, `files_verify_progress`/`_done`, `reindex_progress`/`_done`, `dedup_progress`/`_done`, `dedup_delete_progress`/`_done`, `thumbs_progress`/`_done`, `thumbs_rebuild_progress`/`_done`, `faststart_progress`/`_done`, `faststart_auto_done` (flat `{type, result, error?}`), `recovery_bulk_progress`/`_done`, `disk_rotator_swept` (admin), `purge_all_progress`/`_done`, `purge_all` |
+| Maintenance | `integrity_swept`, `db_integrity_progress`/`_done`, `db_vacuum_progress`/`_done`, `files_verify_progress`/`_done`, `reindex_progress`/`_done`, `dedup_progress`/`_done`, `dedup_delete_progress`/`_done`, `thumbs_progress`/`_done`, `thumbs_rebuild_progress`/`_done`, `faststart_progress`/`_done`, `recovery_bulk_progress`/`_done`, `disk_rotator_swept` (admin), `purge_all_progress`/`_done`, `purge_all` |
 | Rescue | `rescued`, `rescue_sweep_done` |
 | Backup (admin sockets only) | `backup_progress`, `backup_done`, `backup_error`, `backup_queue_drained`, `backup_destination_added`, `backup_destination_updated`, `backup_destination_removed`, `log` |
 | Cluster | `peer_catalog_update`, `cluster_sweep_progress`/`_done` |

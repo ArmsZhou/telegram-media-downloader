@@ -438,7 +438,7 @@ ignored.
 | `FFPROBE_PATH` | `ffprobe` beside `FFMPEG_PATH`, then on `PATH` | ffprobe used to read video durations for seekbar previews. |
 | `FFMPEG_HWACCEL` | unset | Hardware video decoding for thumbnails and seekbar previews: `vaapi`, `qsv`, `cuda`, `videotoolbox`, `d3d11va` or `dxva2`. Overrides **Settings → Advanced**; a backend that fails on the host falls back to the CPU. |
 | `TGDL_VAAPI_DEVICE` | ffmpeg's default render node | VA-API render node for `FFMPEG_HWACCEL=vaapi` seekbar sprites, e.g. `/dev/dri/renderD129` on a host with two GPUs. |
-| `FASTSTART_CONCURRENCY` | `2` | Parallel MP4 faststart rewrites shared by automatic post-download/forward checks and the maintenance scan (max 8). |
+| `FASTSTART_CONCURRENCY` | `2` | Parallel MP4 faststart rewrites (max 8). |
 | `TGDL_DOWNLOAD_THREADS` | `4` | Parts of one file fetched at the same time (1–16). An account that gets a `FLOOD_WAIT` during a file drops to half for its next files and climbs back by one after 8 files without one. `1` fetches one part at a time, as before 3.4.15. |
 | `TGDL_FILE_DC` | unset | `auto`, `media` or `regular`: overrides the **Download route** setting (`download.route`) for every account. |
 | `TGDL_HEVC_HVC1` | `1` | Renames the HEVC sample entry of new MP4 downloads from `hev1` to `hvc1` when the parameter sets are in the `hvcC` box, so Safari and every iOS browser can play them. Lossless: the file size and every sample stay the same. The hash of Telegram's original bytes is kept as `source_hash`, so duplicate detection and the NSFW blocklist still match copies saved before the change. `0` keeps Telegram's bytes unchanged. |

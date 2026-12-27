@@ -119,9 +119,24 @@ tar -xzf tgdl-server-v$VERSION-linux-amd64.tar.gz
 TGDL_DATA_DIR=./data PORT=3000 ./tgdl-server
 ```
 
-Install ffmpeg from your package manager for thumbnails, or point
-`FFMPEG_PATH` at it. `./tgdl-server help` lists the commands (`setup`,
-`backup-restore`, `backup-decrypt`, `backup-oauth`, `version`).
+Install ffmpeg from your package manager for thumbnails and seekbar
+previews, or point `FFMPEG_PATH` at it. If your ffmpeg build lacks the
+`libwebp` encoder (Homebrew ffmpeg on macOS currently does), video thumbnails
+and seekbar sprites automatically fall back to JPEG; install `webp`
+(`brew install webp` on macOS, `sudo apt-get install webp` on Debian/Ubuntu)
+to provide `cwebp` for WebP output, or point `CWEBP_PATH` at an existing
+binary. On startup the server also backfills missing or corrupt video
+thumbnails/seekbar artifacts while preserving valid cached files.
+`./tgdl-server help` lists the commands (`setup`, `backup-restore`,
+`backup-decrypt`, `backup-oauth`, `version`).
+
+Before first-time setup or a local deployment, `python3
+tools/preflight_first_setup.py` checks the binary, ffmpeg/ffprobe, `.command`
+permissions, templates, static safety checks, local ports and WebP encoder
+support without reading secrets. It detects ffmpeg `libwebp` or standalone
+`cwebp`; when both are missing it prints a non-sensitive warning that JPEG
+fallback is active, including the optional install command, and does not fail
+the preflight, block deployment/startup or affect `/health`.
 
 ### Windows with Scoop
 

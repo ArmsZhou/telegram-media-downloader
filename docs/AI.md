@@ -45,8 +45,42 @@ Sprites are built with ffmpeg in the server process, so no sidecar is needed.
 - Settings under `advanced.seekbar`: `intervalSec` (4), `tileWidth` (160),
   `columns` (10), `maxTiles` (240), `format` (`webp` or `jpeg`), `quality`
   (75), `concurrency` (4), `maxRetries` (3) and `hwaccel`.
+- When `format` is `webp`, the server probes `ffmpeg -encoders` for `libwebp`
+  and also checks for the standalone `cwebp` tool. If neither is available
+  (common with Homebrew ffmpeg on macOS), sprites are safely stored as
+  `<id>.jpg` with `"format": "jpeg"` in the sidecar and the matching
+  `image/jpeg` response instead of failing the job. Install `webp`
+  (`brew install webp` on macOS, `sudo apt-get install webp` on Debian/Ubuntu)
+  to restore WebP output via `cwebp`, or point `CWEBP_PATH` at an existing
+  binary. The seekbar health endpoint reports
+  `webpEncoderAvailable`, `configuredFormat`, `effectiveFormat`,
+  `formatFallback` and a warning when JPEG fallback is active.
+- At startup, when `advanced.seekbar.enabled` and `autoOnDownload` are on,
+  a background pass repairs video rows whose seekbar sprite or metadata is
+  missing or corrupt. It skips permanent `missing`/`failed` markers, keeps
+  valid cached files untouched, and logs only aggregate counts.
 - `advanced.seekbar.sidecarUrl` and `SEEKBAR_SIDECAR_URL` are ignored: the
   `seekbar-service` sidecar is not used any more.
+
+## Video thumbnails
+
+Video thumbnails are rendered with ffmpeg and cached under `data/thumbs/`
+(320px wide). Thumbnail and seekbar formats are probed at runtime: when
+ffmpeg lacks `libwebp` and no `cwebp` binary is available (common with
+Homebrew ffmpeg on macOS), thumbnails automatically use the ffmpeg `mjpeg`
+encoder and are stored as `.jpg` beside legacy `.webp` names, served with
+`image/jpeg`. Both formats are accepted by the cache API, maintenance scans,
+front proxy and delete cleanup; corrupt/stub files are regenerated without
+overwriting a valid cached artifact. Install `webp` (`brew install webp`) or
+point `CWEBP_PATH` and `FFMPEG_PATH` at encoders that support WebP to restore
+WebP output.
+
+At startup, after a short delay, a background pass repairs video rows that
+are missing or have corrupt thumbnail or seekbar artifacts. It respects
+`advanced.thumbs.autoOnDownload` and `advanced.seekbar.enabled`/
+`autoOnDownload`, skips permanent seekbar markers, preserves valid cache
+files, and is idempotent across restarts. Logs contain only aggregate counts,
+never IDs or file names.
 
 To stop sprite generation, turn off `advanced.seekbar.enabled` (or only
 `autoOnDownload` to keep the manual tools).

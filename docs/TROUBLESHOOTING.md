@@ -101,6 +101,15 @@ or set `FFMPEG_PATH` to the executable. For hardware decoding set
 `FFMPEG_HWACCEL` (for example `vaapi` with `/dev/dri` passed through); when
 the backend can't start on the host, thumbnails are made on the CPU instead.
 
+Older videos without cached thumbnails are repaired automatically shortly
+after startup when `advanced.thumbs.autoOnDownload` is on (default), and when
+`advanced.seekbar.enabled`/`autoOnDownload` are on for hover sprites. The pass
+keeps valid cache files, repairs missing/corrupt ones, skips permanent
+seekbar `missing`/`failed` markers, and logs only counts. If your ffmpeg lacks
+`libwebp` and no `cwebp` is installed, thumbnail and sprite output falls back
+to JPEG (`.jpg` / `image/jpeg`) instead of failing; install `webp` or set
+`CWEBP_PATH` to restore WebP.
+
 ## Sign-in & dashboard
 
 ### "Web dashboard not initialised" / the setup page
@@ -341,6 +350,22 @@ destination, then choose *Confirm sent* or *Resend*. See
 Hover previews are built by the server when `advanced.seekbar.enabled` is on
 (the default). Faces and NSFW scores need their sidecar containers. See
 [AI troubleshooting](AI.md#troubleshooting).
+
+### Seekbar previews fail with "Unknown encoder 'libwebp'"
+
+Some ffmpeg packages — notably Homebrew ffmpeg on macOS — are built without
+the `libwebp` encoder. Current builds detect this before each batch: if
+`ffmpeg -encoders` lacks `libwebp` and no `cwebp` binary exists, a `webp`
+request automatically produces JPEG sprites (`<id>.jpg`, format `jpeg`,
+`image/jpeg` responses) so hover previews keep working. Check
+`GET /api/maintenance/seekbar/health` for `webpEncoderAvailable`,
+`effectiveFormat` and `formatFallback`. To keep WebP output, install
+`webp` (`brew install webp` on macOS; `sudo apt-get install webp` on
+Debian/Ubuntu) so `cwebp` is found, or set `CWEBP_PATH` to its path.
+`tools/preflight_first_setup.py` detects ffmpeg `libwebp` and `cwebp`; when
+only the JPEG fallback is available it prints a non-sensitive warning with
+the optional install command but does not fail the check or block deployment,
+startup or `/health`.
 
 ### A share link says "Share link is not valid"
 

@@ -9,3 +9,5 @@ Go URL 受理层会在链接消息带有 `grouped_id` 时，仅读取链接消�
 相册读取范围受限于同一 `grouped_id`，不会扫描整个频道。受保护、读取不完整或转发状态不确定时，Bot 会报告失败或超时并停止自动重试。
 
 收到链接后，Bot 会发送一条进度消息并编辑它。下载阶段显示已完成数量，上传阶段显示当前文件、速度、已上传大小、总大小和百分比。相册批量转存会显示“已保持相册分组”。网络抖动不会让长轮询进程退出，失败或超时会保留最终状态。已完成链接会持久化防重，重启后不会重复投递。
+
+`python3 tools/preflight_first_setup.py` 只检查可执行文件、权限和本地端口，不读取密钥；其中会按 `FFMPEG_PATH`/`CWEBP_PATH` 或 PATH 检测 ffmpeg 的 libwebp 与独立 `cwebp`。若两者都缺失，仅输出不阻断部署的非敏感 warning，说明视频缩略图和 seekbar 精灵将自动降级为 JPEG，并给出可选安装命令（macOS：`brew install webp`；Debian/Ubuntu：`sudo apt-get install webp`）。正常启动后服务会延迟执行一次幂等的后台补齐，仅修复缺失或损坏的缩略图/seekbar 产物，保留已有有效缓存，日志只记录汇总数量。

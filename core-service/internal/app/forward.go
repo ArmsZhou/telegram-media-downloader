@@ -73,6 +73,7 @@ type forwardJob struct {
 	route              int
 	directForward      func(context.Context, telegram.ForwardMessageRequest) error
 	sourceMessage      []byte
+	faststartChecked   bool
 }
 
 type forwardDestination struct {
@@ -594,6 +595,15 @@ func (a *App) handleManualForwardEnqueue(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	faststartSeen := map[string]bool{}
+	for _, row := range rows {
+		path := filepath.ToSlash(strings.ReplaceAll(row.path, "\\", "/"))
+		if path == "" || faststartSeen[path] {
+			continue
+		}
+		faststartSeen[path] = true
+		a.autoFaststartVideo(r.Context(), path, "")
+	}
 	queued := 0
 	a.manualForwardMu.Lock()
 	defer a.manualForwardMu.Unlock()
@@ -751,6 +761,15 @@ func (a *App) handleManualForwardGroup(w http.ResponseWriter, r *http.Request) {
 	if err := a.waitForwardAccount(r.Context(), accountID); err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
 		return
+	}
+	faststartSeen := map[string]bool{}
+	for _, row := range rows {
+		path := filepath.ToSlash(strings.ReplaceAll(row.path, "\\", "/"))
+		if path == "" || faststartSeen[path] {
+			continue
+		}
+		faststartSeen[path] = true
+		a.autoFaststartVideo(r.Context(), path, "")
 	}
 	sender, ok := a.forwarder.(interface {
 		SendFiles(context.Context, string, telegram.SendFilesRequest) (string, []int, error)
@@ -2044,6 +2063,10 @@ func (a *App) downloadForForward(ctx context.Context, job *forwardJob) error {
 	if record.SkipReason == "archived" {
 		return errors.New("the file was moved to an archive location; restore it to forward it")
 	}
+	if attachment.Type == "video" && !record.Skipped && record.Path != "" {
+		a.autoFaststartVideo(ctx, record.Path, attachment.Type)
+	}
+	job.faststartChecked = true
 	job.recordID, job.path = record.ID, record.Path
 	job.fileName = path.Base(record.Path)
 	for i := range job.destinations {
@@ -2201,6 +2224,13 @@ func (a *App) forwardToRoute(ctx context.Context, job *forwardJob, accountID str
 		a.forwardFailed(*job, destination, err)
 		return false
 	}
+	ensureFaststart := func() {
+		if job.path == "" || job.faststartChecked {
+			return
+		}
+		job.faststartChecked = true
+		a.autoFaststartVideo(ctx, job.path, "")
+	}
 	directCaption := customCaption(settings) && (job.settings["scanRoute"] == "direct" || job.settings["scanRoute"] == "both" || job.settings["directForward"] == true && settings["protect"] != true || job.stage == "caption_edit_failed")
 	if (job.path == "" || job.stage == "native_forward" || job.stage == "caption_edit_failed") && (!customCaption(settings) || directCaption) && settings["protect"] != true && job.messageID > 0 {
 		sender, ok := a.forwarder.(nativeForwardSender)
@@ -2337,6 +2367,7 @@ func (a *App) forwardToRoute(ctx context.Context, job *forwardJob, accountID str
 			job.destinations[i].FallbackReason = fallbackReason
 			job.destinations[i].Method = "upload"
 		}
+		ensureFaststart()
 		probe, openErr := openMedia(a.downloadsDir, job.path)
 		if openErr == nil {
 			_ = probe.Close()
@@ -2364,6 +2395,7 @@ func (a *App) forwardToRoute(ctx context.Context, job *forwardJob, accountID str
 		job.stage = "fallback_upload"
 		a.persistForwardProgress(ctx, *job)
 	}
+	ensureFaststart()
 	file, err := openMedia(a.downloadsDir, job.path)
 	if err != nil {
 		a.forwardFailed(*job, destination, fmt.Errorf("open downloaded file: %w", err))

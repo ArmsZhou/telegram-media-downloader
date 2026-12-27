@@ -1,19 +1,17 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/botnick/telegram-media-downloader/core-service/internal/faststart"
-	"github.com/botnick/telegram-media-downloader/core-service/internal/hash"
 	"github.com/botnick/telegram-media-downloader/core-service/internal/ws"
 )
 
@@ -101,14 +99,13 @@ func (a *App) handleFaststartStats(w http.ResponseWriter, r *http.Request) {
 		last = cloneConfigValue(a.faststartLastRun)
 	}
 	a.faststartMu.Unlock()
-	ffmpeg := false
-	if _, err := exec.LookPath("ffmpeg"); err == nil {
-		ffmpeg = true
-	}
-	writeJSON(w, 200, map[string]any{"success": true, "ffmpegAvailable": ffmpeg, "lastRun": last, "missing": missing, "optimized": optimized, "pending": pending, "total": len(rows), "unknown": unknown})
+	writeJSON(w, 200, map[string]any{"success": true, "ffmpegAvailable": faststart.FFmpegAvailable(), "lastRun": last, "missing": missing, "optimized": optimized, "pending": pending, "total": len(rows), "unknown": unknown})
 }
-func (a *App) handleFaststartAutoStats(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, 200, map[string]any{"success": true, "ffmpegAvailable": true, "lastAt": nil, "lastError": nil, "lastResult": nil, "already": 0, "errored": 0, "optimized": 0, "skipped": 0, "total": 0})
+func (a *App) handleFaststartAutoStats(w http.ResponseWriter, r *http.Request) {
+	a.faststartMu.Lock()
+	stats := a.loadFaststartAutoStats(r.Context())
+	a.faststartMu.Unlock()
+	writeJSON(w, 200, faststartAutoStatsResponse{Success: true, faststartAutoStats: stats})
 }
 func (a *App) handleFaststartStatus(w http.ResponseWriter, _ *http.Request) {
 	a.faststartMu.Lock()
@@ -135,8 +132,6 @@ func (a *App) handleFaststartScan(w http.ResponseWriter, r *http.Request) {
 	a.faststartStatus = cloneConfigValue(status).(map[string]any)
 	a.faststartMu.Unlock()
 	a.hub.Broadcast(ws.Event{Type: "faststart_progress", Flat: true, Payload: map[string]any{"total": len(rows)}})
-	roots, _ := hash.NewRoots([]string{a.downloadsDir})
-	handler := &faststart.Handler{Roots: roots}
 	already, optimized, errored, skipped := 0, 0, 0, 0
 	for _, row := range rows {
 		path := filepath.Join(a.downloadsDir, filepath.FromSlash(row.path))
@@ -144,22 +139,29 @@ func (a *App) handleFaststartScan(w http.ResponseWriter, r *http.Request) {
 			already++
 			continue
 		}
-		body, _ := json.Marshal(map[string]any{"path": path})
-		req := r.Clone(r.Context())
-		req.Method = http.MethodPost
-		req.Body = io.NopCloser(bytes.NewReader(body))
-		rec := &responseCapture{header: make(http.Header), body: bytes.NewBuffer(nil), status: 200}
-		handler.ServeHTTP(rec, req)
-		if rec.status == 200 {
-			var out map[string]any
-			_ = json.Unmarshal(rec.body.Bytes(), &out)
-			if out["status"] == "optimized" {
-				optimized++
-			} else {
+		stored := filepath.ToSlash(strings.ReplaceAll(row.path, "\\", "/"))
+		opts := faststart.Options{
+			OnCommit: func(commitCtx context.Context, _ string, newSize int64, sha256Hex string) error {
+				if a.library == nil {
+					return errors.New("media library unavailable")
+				}
+				return a.library.UpdateOptimizedMedia(commitCtx, stored, newSize, sha256Hex)
+			},
+		}
+		result, err := faststart.Optimize(r.Context(), path, opts)
+		switch {
+		case err != nil:
+			if result.Status == faststart.StatusSkipped {
 				skipped++
+			} else {
+				errored++
 			}
-		} else {
-			errored++
+		case result.Status == faststart.StatusOptimized:
+			optimized++
+		case result.Status == faststart.StatusAlready:
+			already++
+		default:
+			skipped++
 		}
 	}
 	finished := time.Now()

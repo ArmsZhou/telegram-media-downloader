@@ -241,11 +241,11 @@ function _wireWs() {
         _refreshStats().catch(() => {});
         _refreshAutoStats().catch(() => {});
     });
-    // Per-file auto-optimise broadcast — fires once per downloaded
-    // MP4 / MOV / M4V row, regardless of whether the moov rewrite
-    // actually ran (skipped/already files emit too so the counters
-    // stay honest). Bump the local cache in-place rather than fetch
-    // every time so a busy backfill doesn't hammer the endpoint.
+    // Per-file auto-optimise broadcast from the Go ingest/forward path —
+    // fires once per new video, regardless of whether the moov rewrite
+    // actually ran (skipped/already files emit too so the counters stay
+    // honest). Bump the local cache in-place rather than fetch every time
+    // so a busy backfill doesn't hammer the endpoint.
     ws.on('faststart_auto_done', (m) => {
         const prev = _autoStatsCache || {
             total: 0,

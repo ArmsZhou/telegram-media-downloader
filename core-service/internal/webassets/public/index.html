@@ -2998,10 +2998,10 @@
                      data-page-title-key="maintenance.video.page_title"
                      data-page-subtitle-key="maintenance.video.subtitle">
                     <!-- Auto-optimise on download — indicator card.
-                         Counters maintained by the post-download hook in
-                         src/core/faststart.js (`optimizeDownloadInBackground`)
-                         and served by GET /api/maintenance/faststart/auto-stats.
-                         Live-updated by the `faststart_auto_done` WS event
+                         Counters maintained by the Go ingest/forward faststart
+                         path, persisted in kv and served by
+                         GET /api/maintenance/faststart/auto-stats.
+                         Live-updated by the flat `faststart_auto_done` WS event
                          so a fresh MP4 landing animates the counters. -->
                     <section class="bg-tg-panel rounded-xl p-4 mb-3">
                         <div class="flex items-start justify-between gap-3 flex-wrap">
@@ -3010,7 +3010,7 @@
                                     <span class="inline-flex items-center gap-1.5 text-[10px] uppercase tracking-wide bg-tg-green/20 text-tg-green px-2 py-0.5 rounded-full"><span class="w-1.5 h-1.5 rounded-full bg-tg-green"></span><span data-i18n="maintenance.video.auto.badge">Auto</span></span>
                                     <span data-i18n="maintenance.video.auto.title">Auto-optimise on download</span>
                                 </h2>
-                                <p class="text-xs text-tg-textSecondary mt-0.5" data-i18n="maintenance.video.auto.subtitle">Every newly-downloaded MP4 / MOV / M4V is moov-rewritten in the background before it lands in the gallery. No operator click required — these counters track the auto path only.</p>
+                                <p class="text-xs text-tg-textSecondary mt-0.5" data-i18n="maintenance.video.auto.subtitle">Every newly-downloaded MP4 / MOV / M4V is moov-rewritten during ingest before it lands in the gallery or gets uploaded. No operator click required — these counters track the auto path only.</p>
                             </div>
                             <div id="video-auto-stat-last-wrap" class="text-right shrink-0">
                                 <div class="text-[10px] uppercase tracking-wide text-tg-textSecondary" data-i18n="maintenance.video.auto.last">Last auto run</div>
@@ -3036,7 +3036,7 @@
                             </div>
                         </div>
                         <p id="video-auto-stat-last-error" class="hidden mt-2 text-[11px] text-tg-red truncate"></p>
-                        <p class="text-[11px] text-tg-textSecondary mt-2 leading-relaxed" data-i18n="maintenance.video.auto.help">Counters persist across restarts. "Seen" = how many post-download decisions the hook handled. Use the backfill action below for files that were already in the library before auto-optimise existed.</p>
+                        <p class="text-[11px] text-tg-textSecondary mt-2 leading-relaxed" data-i18n="maintenance.video.auto.help">Counters persist across restarts. "Seen" = how many post-download faststart decisions the server handled. Use the backfill action below for files that were already in the library before auto-optimise existed.</p>
                     </section>
 
                     <section class="bg-tg-panel rounded-xl p-4 mb-3">
@@ -3052,7 +3052,7 @@
                             <div class="flex items-center gap-2 min-w-0 flex-wrap justify-end">
                                 <button id="video-scan-btn" class="tg-btn text-xs px-3 py-1.5 inline-flex items-center gap-1.5"
                                         data-i18n-title="maintenance.video.scan_tooltip"
-                                        title="Backfill the moov rewrite across every MP4 / MOV / M4V already in the library. New downloads are handled automatically by the hook above.">
+                                        title="Backfill the moov rewrite across every MP4 / MOV / M4V already in the library. New downloads are handled automatically during ingest.">
                                     <i class="ri-film-line"></i><span data-i18n="maintenance.video.scan_all">Backfill existing files</span>
                                 </button>
                             </div>

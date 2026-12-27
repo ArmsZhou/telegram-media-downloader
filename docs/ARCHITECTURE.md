@@ -42,7 +42,7 @@ flowchart LR
 | `auth` | Password hashes, web sessions and credential revocation |
 | `webassets/public` | Browser ES modules, prebuilt styles and static pages embedded in the binary |
 | `backup`, `cluster`, `rescue` | Backups and offline restore, peer pairing and catalog sync, rescue retention |
-| `thumbs`, `faststart`, `seekbar`, `jobs` | Thumbnails, MP4 faststart rewrites, seekbar sprites and tracked background jobs |
+| `thumbs`, `faststart`, `seekbar`, `jobs` | Thumbnails, MP4 faststart rewrites (automatic before thumbnails/uploads and on maintenance scan), seekbar sprites and tracked background jobs |
 | `nsfw` | Client for the `tgdl-nsfw` sidecar (the faces client lives in `app`) |
 
 The `front`, `dbscan` and `seekbar` packages started in `tgdl-core`, the 2.x
@@ -59,6 +59,14 @@ they arrive and publish with an exclusive rename, so a concurrent destination
 cannot be overwritten. Journals allow a published file to be registered after a
 restart without downloading it again. Deleting one catalog owner preserves
 bytes still referenced by another owner.
+
+Downloaded MP4-family videos are checked for faststart before ingest
+completion, thumbnails, seekbar generation or forwarding/upload. Rewrites use
+`ffmpeg -c copy` into a unique temp file, validate the output and atomically
+replace the source with catalog metadata in one transaction, rolling back if
+metadata or validation fails. Non-MP4, already-optimised, missing-ffmpeg and
+failed rewrites degrade to a safe no-op so transfer continues with the original
+bytes.
 
 This behavior is covered by native fixture and integration tests in
 `internal/download`, `internal/engine` and `internal/app`.

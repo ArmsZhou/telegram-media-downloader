@@ -1,5 +1,8 @@
 import io
 import json
+import os
+import re
+import stat
 import tempfile
 from pathlib import Path
 import threading
@@ -7,8 +10,34 @@ import time
 import unittest
 from unittest.mock import patch
 
-from link_bot import BOT_COMMANDS, BusinessJsonlLogger, Config, JsonHttp, LinkBotError, LinkTransfer, LocalServiceUnavailable, NetworkError, ProgressReporter, TelegramApiError, TelegramBotApi, TgdlApi, handle_command, parse_message_link, _safe_log_text
+import link_bot
+from link_bot import BOT_COMMANDS, BusinessJsonlLogger, Config, JsonHttp, LinkBotError, LinkTransfer, LocalServiceUnavailable, NetworkError, ProgressReporter, TelegramApiError, TelegramBotApi, TgdlApi, handle_command, log_event, parse_message_link, _safe_log_text
 import urllib.error
+
+_ISOLATED_LOG_DIR = None
+_ORIGINAL_LOG_PATH = None
+
+
+def setUpModule():
+    global _ISOLATED_LOG_DIR, _ORIGINAL_LOG_PATH
+    _ORIGINAL_LOG_PATH = link_bot.LOG_PATH
+    _ISOLATED_LOG_DIR = tempfile.TemporaryDirectory(prefix="linkbot-test-")
+    link_bot.LOG_PATH = Path(_ISOLATED_LOG_DIR.name) / "linkbot.log"
+
+
+def tearDownModule():
+    link_bot.LOG_PATH = _ORIGINAL_LOG_PATH
+    _ISOLATED_LOG_DIR.cleanup()
+
+
+class LogIsolationTests(unittest.TestCase):
+    def test_default_log_path_is_isolated_from_production(self):
+        production = Path(link_bot.__file__).with_name("linkbot.log")
+        self.assertNotEqual(link_bot.LOG_PATH, production)
+        self.assertIsNotNone(_ISOLATED_LOG_DIR)
+        self.assertEqual(link_bot.LOG_PATH.parent, Path(_ISOLATED_LOG_DIR.name))
+        log_event("isolation probe")
+        self.assertIn("isolation probe", link_bot.LOG_PATH.read_text(encoding="utf-8"))
 
 
 class BusinessJsonlLoggerTests(unittest.TestCase):
@@ -54,6 +83,110 @@ class BusinessJsonlLoggerTests(unittest.TestCase):
     def test_write_failure_is_swallowed(self):
         logger = BusinessJsonlLogger(Path("/dev/null/impossible.jsonl"))
         logger.emit(task_id="t", phase="final", status="failed", error="x")
+
+    def test_log_event_redacts_and_flattens_sensitive_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "linkbot.log"
+            with patch("link_bot.LOG_PATH", path):
+                log_event("poll error HTTP 500: bad/path bot123:SECRET 13800138000 https://x.test/?token=SECRET\nsecond line")
+                log_event("x" * 300)
+            lines = path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("poll error HTTP 500: bad/path", lines[0])
+            self.assertIn("[redacted-token]", lines[0])
+            self.assertIn("[redacted-number]", lines[0])
+            self.assertIn("[redacted-url]", lines[0])
+            self.assertNotIn("SECRET", lines[0])
+            self.assertNotIn("13800138000", lines[0])
+            self.assertIn("second line", lines[0])
+            self.assertLessEqual(len(lines[1].split(" ", 2)[2]), 240)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+
+class SafeDebugLoggingTests(unittest.TestCase):
+    KEY = "a" * 64
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.log_path = Path(self.directory.name) / "linkbot.log"
+
+    def write_logs(self, texts, env):
+        with patch.dict(os.environ, env, clear=True), patch("link_bot.LOG_PATH", self.log_path):
+            for text in texts:
+                log_event(text)
+        return self.log_path.read_text(encoding="utf-8").splitlines()
+
+    def debug_env(self, **overrides):
+        env = {"TGDL_SAFE_DEBUG": "1", "TGDL_LOG_HMAC_KEY": self.KEY}
+        env.update(overrides)
+        return env
+
+    def test_safe_debug_defaults_off_without_hash(self):
+        line = self.write_logs([
+            "token bot123:SECRET password=hunter2 https://x.test/?token=SECRET 13800138000"
+        ], {})[0]
+        self.assertIn("[redacted-token]", line)
+        self.assertIn("[redacted-secret]", line)
+        self.assertIn("[redacted-url]", line)
+        self.assertIn("[redacted-number]", line)
+        self.assertNotIn("h1_", line)
+        for secret in ("SECRET", "hunter2", "13800138000"):
+            self.assertNotIn(secret, line)
+        self.assertEqual(_safe_log_text("/private/phone/secret.mp4"), "secret.mp4")
+        self.assertEqual(stat.S_IMODE(self.log_path.stat().st_mode), 0o600)
+
+    def test_safe_debug_requires_explicit_enable_value(self):
+        for value in ("", "0", "false", "yes"):
+            with self.subTest(value=value):
+                self.log_path.unlink(missing_ok=True)
+                line = self.write_logs(["bot123:SECRET"], {"TGDL_SAFE_DEBUG": value, "TGDL_LOG_HMAC_KEY": self.KEY})[0]
+                self.assertIn("[redacted-token]", line)
+                self.assertNotIn("h1_", line)
+
+    def test_safe_debug_without_salt_fails_closed(self):
+        line = self.write_logs(["bot123:SECRET"], {"TGDL_SAFE_DEBUG": "1"})[0]
+        self.assertIn("[redacted-token]", line)
+        self.assertNotIn("h1_", line)
+        self.assertNotIn("SECRET", line)
+
+    def test_safe_debug_correlates_same_input_and_separates_different_inputs(self):
+        lines = self.write_logs(
+            ["token bot123:SECRET", "token bot123:SECRET", "token bot999:OTHER"],
+            self.debug_env(),
+        )
+        tags = re.findall(r"\[redacted-token:(h1_[0-9a-f]{32})\]", "\n".join(lines))
+        self.assertEqual(len(tags), 3)
+        self.assertEqual(tags[0], tags[1])
+        self.assertNotEqual(tags[0], tags[2])
+        joined = "\n".join(lines)
+        for secret in ("SECRET", "OTHER", "bot123", "bot999"):
+            self.assertNotIn(secret, joined)
+        self.assertEqual(stat.S_IMODE(self.log_path.stat().st_mode), 0o600)
+
+    def test_safe_debug_hashes_all_redacted_kinds_without_plaintext(self):
+        line = self.write_logs(
+            ["bot123:SECRET https://x.test/?token=SECRET 13800138000 password=hunter2"],
+            self.debug_env(),
+        )[0]
+        for placeholder in ("[redacted-token:h1_", "[redacted-url:h1_", "[redacted-number:h1_", "[redacted-secret:h1_"):
+            self.assertIn(placeholder, line)
+        self.assertEqual(len(re.findall(r"h1_[0-9a-f]{32}", line)), 4)
+        for secret in ("SECRET", "hunter2", "13800138000"):
+            self.assertNotIn(secret, line)
+        self.assertEqual(_safe_log_text("/private/phone/clip.mp4"), "clip.mp4")
+
+    def test_safe_debug_redacts_quoted_secret_with_spaces(self):
+        line = self.write_logs(["password='hunter two' token=abc123"], self.debug_env())[0]
+        self.assertEqual(len(re.findall(r"\[redacted-secret:h1_[0-9a-f]{32}\]", line)), 2)
+        for secret in ("hunter", "two", "abc123"):
+            self.assertNotIn(secret, line)
+
+    def test_safe_debug_hash_depends_on_install_salt(self):
+        first = re.search(r"h1_[0-9a-f]{32}", self.write_logs(["bot123:SECRET"], self.debug_env())[0]).group(0)
+        self.log_path.unlink()
+        second = re.search(r"h1_[0-9a-f]{32}", self.write_logs(["bot123:SECRET"], self.debug_env(TGDL_LOG_HMAC_KEY="b" * 64))[0]).group(0)
+        self.assertNotEqual(first, second)
 
 
 class FakeTgdl:
@@ -304,6 +437,127 @@ class LinkBotTests(unittest.TestCase):
         reporter.start("开始")
         self.assertFalse(reporter.update("完成", force=True))
         self.assertEqual(bot.calls, ["send", "edit"])
+
+    def test_edit_timeout_recovers_after_backoff_without_duplicate_message(self):
+        class FlakyBot:
+            def __init__(self):
+                self.calls = []
+                self.fail_next = True
+            def send(self, chat_id, text):
+                self.calls.append(("send", text))
+                return 7
+            def edit(self, chat_id, message_id, text):
+                self.calls.append(("edit", message_id, text))
+                if self.fail_next:
+                    self.fail_next = False
+                    raise NetworkError("Telegram Bot API network failure")
+        bot = FlakyBot()
+        reporter = ProgressReporter(bot, 1)
+        clock = [100.0]
+        with patch("link_bot.time.monotonic", side_effect=lambda: clock[0]):
+            self.assertTrue(reporter.start("开始"))
+            self.assertFalse(reporter.update("下载中"))
+            self.assertEqual(reporter.network_failures, 1)
+            self.assertFalse(reporter.locked)
+            self.assertEqual(reporter.progress_id, 7)
+            # Inside the backoff window updates are skipped without network I/O.
+            clock[0] = 100.5
+            self.assertFalse(reporter.update("下载中 2"))
+            self.assertEqual(len([c for c in bot.calls if c[0] == "edit"]), 1)
+            # Once the bounded backoff expires, the same message is edited again.
+            clock[0] = 101.1
+            self.assertTrue(reporter.update("下载中 2"))
+            self.assertEqual(reporter.network_failures, 0)
+            # The final result also updates even if it arrives inside a backoff window.
+            self.assertTrue(reporter.update("转存成功", force=True))
+        edits = [c for c in bot.calls if c[0] == "edit"]
+        self.assertEqual([c[1] for c in edits], [7, 7, 7])
+        self.assertEqual(len([c for c in bot.calls if c[0] == "send"]), 1)
+        self.assertEqual(reporter.progress_id, 7)
+
+    def test_edit_timeout_backoff_is_bounded_and_final_force_bypasses_wait(self):
+        class DownBot:
+            def __init__(self):
+                self.sends = 0
+                self.edits = 0
+                self.fail = True
+            def send(self, chat_id, text):
+                self.sends += 1
+                return 5
+            def edit(self, chat_id, message_id, text):
+                self.edits += 1
+                if self.fail:
+                    raise NetworkError("Telegram Bot API network failure")
+        bot = DownBot()
+        reporter = ProgressReporter(bot, 1)
+        clock = [10.0]
+        with patch("link_bot.time.monotonic", side_effect=lambda: clock[0]):
+            reporter.start("开始")
+            self.assertFalse(reporter.update("一"))
+            self.assertAlmostEqual(reporter.network_retry_at, 11.0)
+            clock[0] = 11.0
+            self.assertFalse(reporter.update("二"))
+            self.assertAlmostEqual(reporter.network_retry_at, 13.0)
+            # Final force ignores the pending backoff, still edits the same id,
+            # and never sends a replacement for an unknown edit outcome.
+            clock[0] = 11.2
+            bot.fail = False
+            self.assertTrue(reporter.update("完成", force=True))
+        self.assertEqual(bot.sends, 1)
+        self.assertEqual(bot.edits, 3)
+        self.assertEqual(reporter.progress_id, 5)
+        self.assertFalse(reporter.locked)
+
+    def test_concurrent_updates_serialize_replacement(self):
+        class SlowBot:
+            def __init__(self):
+                self.calls = []
+                self.sends = 0
+                self.edits = 0
+                self.active = 0
+                self.max_active = 0
+                self.guard = threading.Lock()
+            def _enter(self):
+                with self.guard:
+                    self.active += 1
+                    self.max_active = max(self.max_active, self.active)
+            def _leave(self):
+                with self.guard:
+                    self.active -= 1
+            def send(self, chat_id, text):
+                self._enter()
+                try:
+                    time.sleep(0.01)
+                    self.sends += 1
+                    self.calls.append("send")
+                    return 20
+                finally:
+                    self._leave()
+            def edit(self, chat_id, message_id, text):
+                self._enter()
+                try:
+                    time.sleep(0.02)
+                    self.edits += 1
+                    self.calls.append(("edit", message_id))
+                    if self.edits == 1:
+                        raise TelegramApiError("Telegram Bot API 请求失败：message to edit not found")
+                finally:
+                    self._leave()
+        bot = SlowBot()
+        reporter = ProgressReporter(bot, 1)
+        reporter.progress_id = 1
+        results = []
+        threads = [threading.Thread(target=lambda text=text: results.append(reporter.update(text, force=True)))
+                   for text in ("一", "二")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(2)
+        self.assertEqual(bot.sends, 1)
+        self.assertEqual(bot.max_active, 1)
+        self.assertEqual(reporter.progress_id, 20)
+        self.assertFalse(reporter.locked)
+        self.assertEqual(len(results), 2)
 
     def test_parse_public(self):
         link = parse_message_link("https://t.me/example/44")
@@ -562,6 +816,18 @@ class ReliabilityBoundaryTests(unittest.TestCase):
         for result in ('bad', {'x': 1}, {'message_id': 'bad'}):
             api=TelegramBotApi('x'); api.request=lambda *a, result=result, **k: {'ok':True,'result':result}
             with self.assertRaises(NetworkError): api.send(1,'x')
+    def test_repeated_edit_timeout_never_sends_replacement(self):
+        class B:
+            def __init__(self): self.calls = []
+            def send(self, *a): self.calls.append("send"); return 9
+            def edit(self, *a): self.calls.append("edit"); raise NetworkError("timeout")
+        b = B(); r = ProgressReporter(b, 1); r.progress_id = 1
+        self.assertFalse(r.update("一", True))
+        self.assertFalse(r.update("二", True))
+        self.assertEqual(b.calls, ["edit", "edit"])
+        self.assertFalse(r.locked)
+        self.assertEqual(r.progress_id, 1)
+
     def test_replacement_unknown_locks_and_nonwhitelist_does_not_replace(self):
         class B:
             def __init__(self, err): self.c=[]; self.err=err

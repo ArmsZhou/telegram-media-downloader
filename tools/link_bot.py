@@ -7,6 +7,8 @@ work to the local botnick HTTP API and never handles a Telegram user session.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import hmac
 import http.client
 import socket
 import json
@@ -28,21 +30,65 @@ from pathlib import Path
 LINK_RE = re.compile(r"^https?://(?:t\.me|telegram\.me)/([^?#]+?)/?(?:\?.*)?$")
 LOG_PATH = Path(__file__).with_name("linkbot.log")
 STATE_PATH = Path(__file__).with_name("linkbot-state.json")
+SAFE_DEBUG_ENV = "TGDL_SAFE_DEBUG"
+LOG_HMAC_KEY_ENV = "TGDL_LOG_HMAC_KEY"
+LOG_HASH_PREFIX = "h1_"
 # A transfer may legitimately take longer than this while it continues to
 # make progress.  Tests override these constants with a short interval.
 DOWNLOAD_INACTIVITY_TIMEOUT = 120.0
 UPLOAD_INACTIVITY_TIMEOUT = 120.0
 
 
-def _safe_log_text(value: Any, limit: int = 160) -> str | None:
+def _safe_debug_hash_key() -> bytes | None:
+    if os.environ.get(SAFE_DEBUG_ENV, "").strip().lower() not in {"1", "true"}:
+        return None
+    key = os.environ.get(LOG_HMAC_KEY_ENV, "").strip()
+    return key.encode("utf-8") if len(key) >= 32 else None
+
+
+def _log_hash_tag(key: bytes | None, kind: str, value: str) -> str:
+    if key is None:
+        return ""
+    digest = hmac.new(key, f"{kind}\0{value}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return f":{LOG_HASH_PREFIX}{digest}"
+
+
+_LOG_REDACT_RE = re.compile(
+    r"(?P<url>https?://[^\s?]+(?:\?[^\s]*)?)"
+    r"|(?P<token>bot\d+:[A-Za-z0-9_-]+)"
+    r"|(?P<secret>\b(?:password|passwd|pwd|secret|token)\s*[=:]\s*"
+    r"(?:\"(?P<secret_dq>[^\"]*)\"|'(?P<secret_sq>[^']*)'|(?P<secret_value>[^\s'\",}]+)))"
+    r"|(?P<number>\b\d{6,}\b)",
+    re.I,
+)
+
+
+def _safe_log_text(value: Any, limit: int = 160, *, basename: bool = True) -> str | None:
     """Remove paths, control characters and common credentials from log text."""
     if value is None:
         return None
     text = str(value).replace("\\", "/")
-    text = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "[redacted-token]", text, flags=re.I)
-    text = re.sub(r"\b\d{6,}\b", "[redacted-number]", text)
-    text = re.sub(r"https?://[^\s?]+(?:\?[^\s]*)?", "[redacted-url]", text, flags=re.I)
-    text = text.rsplit("/", 1)[-1]
+    hash_key = _safe_debug_hash_key()
+
+    def redact(match: re.Match[str]) -> str:
+        if match.group("url"):
+            kind, raw = "url", match.group(0)
+        elif match.group("token"):
+            kind, raw = "token", match.group(0)
+        elif match.group("secret"):
+            kind = "secret"
+            raw = next(
+                value
+                for value in (match.group("secret_dq"), match.group("secret_sq"), match.group("secret_value"))
+                if value is not None
+            )
+        else:
+            kind, raw = "number", match.group(0)
+        return f"[redacted-{kind}{_log_hash_tag(hash_key, kind, raw)}]"
+
+    text = _LOG_REDACT_RE.sub(redact, text)
+    if basename:
+        text = text.rsplit("/", 1)[-1]
     text = re.sub(r"[\x00-\x1f\x7f]", " ", text).strip()
     return text[:limit] or None
 
@@ -128,9 +174,12 @@ BOT_COMMANDS = (
 
 def log_event(text: str) -> None:
     """Append a short, non-secret diagnostic line for local troubleshooting."""
+    line = _safe_log_text(text, limit=240, basename=False)
+    if not line:
+        return
     try:
         with LOG_PATH.open("a", encoding="utf-8") as handle:
-            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text[:240]}\n")
+            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
         os.chmod(LOG_PATH, 0o600)
     except OSError:
         pass
@@ -902,8 +951,21 @@ REPLACEABLE_EDIT_ERRORS = (
 )
 
 
+PROGRESS_UPDATE_MIN_INTERVAL = 2.0
+PROGRESS_NETWORK_RETRY_BASE = 1.0
+PROGRESS_NETWORK_RETRY_MAX = 30.0
+
+
 class ProgressReporter:
-    """Own the progress message lifecycle and avoid retries with unknown delivery."""
+    """Own the progress message lifecycle and avoid retries with unknown delivery.
+
+    A transport failure while editing an existing message leaves the message
+    id valid, so it is retried with bounded exponential backoff instead of
+    permanently locking the reporter. We never send a replacement message for
+    an unknown edit outcome because that could duplicate the progress entry.
+    Only an unknown replacement/fallback send (where no message id is known)
+    is terminal.
+    """
 
     def __init__(self, bot: TelegramBotApi, chat_id: int):
         self.bot = bot
@@ -915,89 +977,120 @@ class ProgressReporter:
         self.fallback_attempted = False
         self.replacement_used = False
         self.locked = False
+        self.network_failures = 0
+        self.network_retry_at = 0.0
+        # Serialize send/edit/replacement decisions: concurrent callers must not
+        # race into duplicate sends or overlapping edits of the same message.
+        self._lock = threading.RLock()
+
+    def _reset_network_retry(self) -> None:
+        self.network_failures = 0
+        self.network_retry_at = 0.0
+
+    def _record_network_failure(self) -> None:
+        self.network_failures += 1
+        exponent = min(self.network_failures - 1, 6)
+        delay = min(PROGRESS_NETWORK_RETRY_MAX, PROGRESS_NETWORK_RETRY_BASE * (2 ** exponent))
+        self.network_retry_at = time.monotonic() + delay
 
     def start(self, text: str) -> bool:
-        try:
-            message_id = self.bot.send(self.chat_id, text)
-        except NetworkError as exc:
-            # A timeout can mean Telegram received the message. Never retry it
-            # automatically because that can create a duplicate progress entry.
-            self.initial_delivery_unknown = True
-            log_event("initial progress send outcome unknown " + str(exc))
-            return False
-        except LinkBotError as exc:
-            log_event("initial progress send failed " + str(exc))
-            return False
-        self.progress_id = message_id
-        self.last_progress_text = text
-        return message_id is not None
+        with self._lock:
+            try:
+                message_id = self.bot.send(self.chat_id, text)
+            except NetworkError as exc:
+                # A timeout can mean Telegram received the message. Never retry
+                # it automatically because that can create a duplicate entry.
+                self.initial_delivery_unknown = True
+                log_event("initial progress send outcome unknown " + str(exc))
+                return False
+            except LinkBotError as exc:
+                log_event("initial progress send failed " + str(exc))
+                return False
+            self.progress_id = message_id
+            self.last_progress_text = text
+            self._reset_network_retry()
+            return message_id is not None
 
     def fail(self, status: str) -> bool:
         """Send the single allowed fallback, with a terminal attempt marker."""
-        if self.fallback_attempted or self.initial_delivery_unknown or self.locked:
-            return False
-        return self.update(status, force=True)
+        with self._lock:
+            if self.fallback_attempted or self.initial_delivery_unknown or self.locked:
+                return False
+            return self.update(status, force=True)
 
     def update(self, status: str, force: bool = False) -> bool:
-        if force:
-            log_event("final " + status)
-        if self.locked:
-            return False
-        if self.progress_id is None:
-            if force and not self.initial_delivery_unknown and not self.fallback_attempted:
+        with self._lock:
+            if force:
+                log_event("final " + status)
+            if self.locked:
+                return False
+            if self.progress_id is None:
+                if force and not self.initial_delivery_unknown and not self.fallback_attempted:
+                    self.fallback_attempted = True
+                    try:
+                        replacement = self.bot.send(self.chat_id, status)
+                    except LinkBotError as exc:
+                        self.locked = True
+                        log_event("progress send failed " + str(exc))
+                        return False
+                    if replacement is None:
+                        self.locked = True
+                        return False
+                    self.progress_id = replacement
+                    self.last_progress = time.monotonic()
+                    self.last_progress_text = status
+                    self._reset_network_retry()
+                    return True
+                return False
+            now = time.monotonic()
+            if not force:
+                if self.network_failures and now < self.network_retry_at:
+                    return False
+                if now - self.last_progress < PROGRESS_UPDATE_MIN_INTERVAL:
+                    return True
+            if status == self.last_progress_text and not self.network_failures:
+                self.last_progress = now
+                return True
+            try:
+                self.bot.edit(self.chat_id, self.progress_id, status)
+            except TelegramApiError as exc:
+                if "message is not modified" in str(exc).lower():
+                    self.last_progress = now
+                    self.last_progress_text = status
+                    self._reset_network_retry()
+                    return True
+                if self.replacement_used or not any(item in str(exc).lower() for item in REPLACEABLE_EDIT_ERRORS):
+                    log_event("edit not replaceable " + str(exc))
+                    return False
+                self.replacement_used = True
                 self.fallback_attempted = True
+                # This whitelist proves that the old message cannot be edited.
                 try:
                     replacement = self.bot.send(self.chat_id, status)
-                except LinkBotError as exc:
+                except LinkBotError as send_exc:
                     self.locked = True
-                    log_event("progress send failed " + str(exc))
+                    log_event("progress replacement failed " + str(send_exc))
                     return False
-                self.progress_id = replacement
-                self.last_progress_text = status
-                return replacement is not None
-            return False
-        now = time.monotonic()
-        if not force and now - self.last_progress < 2.0:
-            return True
-        if status == self.last_progress_text:
+                if replacement is not None:
+                    self.progress_id = replacement
+                    self.last_progress = now
+                    self.last_progress_text = status
+                    self._reset_network_retry()
+                    log_event("progress replacement sent")
+                else:
+                    self.locked = True
+                return False
+            except NetworkError as exc:
+                # Edit delivery is unknown after a transport failure, but the
+                # message id is still valid. Retry editing the same message
+                # after a bounded backoff; never send a replacement here.
+                self._record_network_failure()
+                log_event("edit outcome unknown; will retry " + str(exc))
+                return False
             self.last_progress = now
+            self.last_progress_text = status
+            self._reset_network_retry()
             return True
-        try:
-            self.bot.edit(self.chat_id, self.progress_id, status)
-        except TelegramApiError as exc:
-            if "message is not modified" in str(exc).lower():
-                self.last_progress = now
-                self.last_progress_text = status
-                return True
-            if self.replacement_used or not any(item in str(exc).lower() for item in REPLACEABLE_EDIT_ERRORS):
-                log_event("edit not replaceable " + str(exc))
-                return False
-            self.replacement_used = True
-            self.fallback_attempted = True
-            # This whitelist proves that the old message cannot be edited.
-            try:
-                replacement = self.bot.send(self.chat_id, status)
-            except LinkBotError as send_exc:
-                self.locked = True
-                log_event("progress replacement failed " + str(send_exc))
-                return False
-            if replacement is not None:
-                self.progress_id = replacement
-                self.last_progress = now
-                self.last_progress_text = status
-                log_event("progress replacement sent")
-            else:
-                self.locked = True
-            return False
-        except NetworkError as exc:
-            # Edit delivery is unknown after a transport failure. A replacement
-            # could duplicate a message that Telegram already edited.
-            self.locked = True
-            log_event("edit outcome unknown " + str(exc))
-            return False
-        self.last_progress = now
-        self.last_progress_text = status
-        return True
 
 
 def run() -> None:
